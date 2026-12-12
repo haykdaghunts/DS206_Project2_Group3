@@ -1,5 +1,318 @@
 # DS206_Project2_Group3
 
-DS 206 Group Project #2: Dimensional Data Store (ORDER_DDS) creation and population pipeline.
+DS 206 Group Project #2: an ETL pipeline that builds and populates the **ORDER_DDS** dimensional data store (star schema) from `raw_data_source.xlsx`.
 
-This README will be expanded with setup instructions (Docker & Python environment), architecture overview, pipeline execution commands, audit schema details, and testing instructions.
+The pipeline runs on **SQL Server in Docker**. It validates the staging data with **Pydantic**, records every run and task in an **audit schema**, writes structured logs, and has a **pytest** suite of unit and integration tests.
+
+```bash
+python main.py --start_date=1996-07-01 --end_date=1998-12-31
+```
+
+---
+
+## Table of contents
+1. [Architecture](#1-architecture)
+2. [Dimensional model (Group 3)](#2-dimensional-model-group-3)
+3. [Setup](#3-setup)
+4. [Configuration](#4-configuration)
+5. [Running the pipeline (CLI)](#5-running-the-pipeline-cli)
+6. [Data quality rules (Pydantic)](#6-data-quality-rules-pydantic)
+7. [Audit schema and example queries](#7-audit-schema-and-example-queries)
+8. [Logging](#8-logging)
+9. [Testing](#9-testing)
+10. [Design decisions](#10-design-decisions)
+11. [Repository layout](#11-repository-layout)
+12. [Team](#12-team)
+
+---
+
+## 1. Architecture
+
+```
+raw_data_source.xlsx (10 sheets)
+        │  load_staging      : TRUNCATE + INSERT, one transaction
+        ▼
+ORDER_DDS.dbo.staging_raw_*  (10 tables, staging_raw_id_sk IDENTITY)
+        │  validate_staging  : Pydantic models; bad rows → audit.validation_errors and removed from staging
+        ▼
+update_dim_*.sql             : 8 parametrized MERGE scripts (SCD1 / SCD1+delete / SCD2 / SCD3+delete / SCD4)
+        ▼
+update_fact.sql              : MERGE into FactOrders for [start_date, end_date]
+update_fact_error.sql        : order lines whose natural keys do not resolve → fact_error
+        ▼
+ORDER_DDS.dbo.FactOrders  /  ORDER_DDS.dbo.fact_error
+
+audit.pipeline_runs  ← one row per run (execution_id)
+audit.task_logs      ← one row per task (rows read / inserted / updated / deleted / quarantined)
+logs/logs_dimensional_data_pipeline.txt ← every log line tagged with execution_id
+```
+
+The pipeline is orchestrated by `DimensionalDataFlow.exec(start_date, end_date)` (`pipeline_dimensional_data/flow.py`). It runs the tasks in this order:
+
+| # | Task | Reads | Writes |
+|---|---|---|---|
+| 1 | `load_staging` | raw_data_source.xlsx | staging_raw_* |
+| 2 | `validate_staging` | staging_raw_* | audit.validation_errors (quarantine) |
+| 3 | `update_dim_region` | staging_raw_Region | DimRegion |
+| 4 | `update_dim_territories` | staging_raw_Territories | DimTerritories |
+| 5 | `update_dim_categories` | staging_raw_Categories | DimCategories |
+| 6 | `update_dim_suppliers` | staging_raw_Suppliers | DimSuppliers, DimSuppliers_History |
+| 7 | `update_dim_products` | staging_raw_Products | DimProducts |
+| 8 | `update_dim_customers` | staging_raw_Customers | DimCustomers |
+| 9 | `update_dim_employees` | staging_raw_Employees | DimEmployees |
+| 10 | `update_dim_shippers` | staging_raw_Shippers | DimShippers |
+| 11 | `update_fact` | staging_raw_Orders + OrderDetails + dimensions | FactOrders |
+| 12 | `update_fact_error` | staging_raw_Orders + OrderDetails + dimensions | fact_error |
+
+Every task returns `{'success': True/False, ...}`. If a task fails, its transaction is rolled back, every task after it is logged as `SKIPPED`, and the run is marked `FAILED`.
+
+---
+
+## 2. Dimensional model (Group 3)
+
+| Table | Type | How changes are handled |
+|---|---|---|
+| `DimCategories` | SCD1 with delete | Attributes are overwritten in place; rows removed from the source are deleted |
+| `DimCustomers` | SCD2 | A change closes the current row (`ValidTo`, `IsCurrent = 0`) and inserts a new version with the same `CustomerID_Durable_SK` |
+| `DimEmployees` | SCD1 with delete | Overwrite in place; deleted from the source → deleted |
+| `DimProducts` | SCD2 | Same as DimCustomers (`ProductID_Durable_SK`) |
+| `DimRegion` | SCD1 | Overwrite in place |
+| `DimShippers` | SCD1 | Overwrite in place |
+| `DimSuppliers` | SCD4 | `DimSuppliers` holds only the current version; the previous version (or a deleted row) is moved to `DimSuppliers_History` with `ValidFrom`/`ValidTo`/`ChangeType` |
+| `DimTerritories` | SCD3 with delete | `TerritoryDescription` is tracked as `_Current` and `_Prior` (+ `_ChangedAt`); deleted from the source → deleted |
+| `FactOrders` | Snapshot | Grain: one order line (OrderID, ProductID). MERGE for the requested date window; never deletes |
+| `fact_error` | — | Order lines in the window whose customer, product, employee, shipper or territory key does not resolve, with an `error_reason` |
+| `Dim_SOR` | — | System of record: one row per staging raw table (`SOR_SK`, `staging_raw_table_name`) |
+
+Common columns:
+- **Every dimension:** `{X}ID_SK` (surrogate key from a `SEQUENCE`), `{X}ID_NK` (natural key), `SOR_SK` (FK to `Dim_SOR`) and `staging_raw_id_nk` (the `staging_raw_id_sk` of the source row).
+- **FactOrders:** also carries `SOR_SK`, `staging_raw_id_sk` and the `execution_id` of the run that loaded it.
+
+The DDL lives in `infrastructure_initiation/`:
+- `dimensional_db_creation.sql`: the ORDER_DDS database
+- `staging_raw_table_creation.sql`: the 10 staging tables
+- `dimensional_db_table_creation.sql`: sequences, Dim_SOR, dimensions, fact, fact_error and the audit schema
+
+---
+
+## 3. Setup
+
+### 3.1 Prerequisites
+- **Python 3.11+**
+- **Docker Desktop.** On Apple Silicon, enable *Settings → General → Use Rosetta for x86/amd64 emulation*; the SQL Server image is amd64 only.
+- **Microsoft ODBC Driver 18 for SQL Server**
+  - macOS:
+    ```bash
+    brew tap microsoft/mssql-release https://github.com/Microsoft/homebrew-mssql-release
+    brew update
+    HOMEBREW_ACCEPT_EULA=Y brew install msodbcsql18 mssql-tools18
+    ```
+  - Windows: install the MSI from <https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server>
+  - Linux: follow the same page for your distribution.
+
+### 3.2 Start SQL Server (Docker)
+```bash
+cd docker
+cp .env.example .env            # set MSSQL_SA_PASSWORD (and MSSQL_PORT if 1433 is taken)
+docker compose up -d
+docker compose logs db-init     # should end with: ORDER_DDS initialized successfully.
+cd ..
+```
+- `sqlserver` runs SQL Server 2022 with a healthcheck. Data persists in the `mssql_data` volume.
+- `db-init` is a one-shot container. It waits for SQL Server, then `docker/init_db.sh` runs the three `infrastructure_initiation/` scripts in order. It skips them if ORDER_DDS is already fully built.
+- Clean rebuild: `docker compose down -v && docker compose up -d`
+- Stop without losing data: `docker compose down`
+
+### 3.3 Python environment
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+export MSSQL_SA_PASSWORD='Group3_Strong!Pass'   # same value as docker/.env
+```
+
+---
+
+## 4. Configuration
+
+`sql_server_config.cfg`:
+```ini
+[ORDER_DDS]
+Driver={ODBC Driver 18 for SQL Server}
+Server=localhost,1433
+Database=ORDER_DDS
+UID=sa
+PWD=
+Encrypt=yes
+TrustServerCertificate=yes
+```
+
+The password is never committed. Values can be overridden with environment variables:
+
+| Variable | Overrides | Example |
+|---|---|---|
+| `MSSQL_SA_PASSWORD` | `PWD` | `Group3_Strong!Pass` |
+| `DB_SERVER` | `Server` | `localhost,1434` |
+| `DB_USER` | `UID` | `sa` |
+
+<!-- TODO(RobertSarinyan): confirm the env-var names and precedence once utils.get_sql_config is merged. -->
+
+Pipeline settings live in `pipeline_dimensional_data/config.py`: paths, database/schema names, the sheet → staging table map, the dimension order and the validation halt threshold.
+
+---
+
+## 5. Running the pipeline (CLI)
+
+```bash
+python main.py --start_date=YYYY-MM-DD --end_date=YYYY-MM-DD
+```
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `--start_date` | yes | First order date (inclusive) loaded into FactOrders / fact_error |
+| `--end_date` | yes | Last order date (inclusive); must be ≥ `start_date` |
+
+Examples:
+```bash
+# full history (source orders run from 1996-07-04 to 1998-05-06)
+python main.py --start_date=1996-07-01 --end_date=1998-12-31
+
+# a single year
+python main.py --start_date=1997-01-01 --end_date=1997-12-31
+```
+- Exit code `0` means the run succeeded; `1` means the run failed or the arguments were invalid.
+- Staging and dimensions are always fully refreshed. The date window only limits the fact and fact_error loads.
+- Re-running with the same arguments is safe (idempotent): it changes nothing.
+
+<!-- TODO(RobertSarinyan): paste a sample console summary from main.py. -->
+
+---
+
+## 6. Data quality rules (Pydantic)
+
+`pipeline_dimensional_data/validators.py` validates every staging row right after `load_staging` and before any dimension or fact transformation.
+
+**Severity:**
+- **CRITICAL**: the row is written to `audit.validation_errors` (with its JSON payload) and deleted from staging, i.e. quarantined.
+- **WARNING**: the issue is logged in `audit.validation_errors` and the row stays.
+- **Halt**: if a staging table is empty, or more than **5 %** of its rows are CRITICAL, the validation task fails. Nothing is deleted, and all downstream tasks are skipped.
+
+| Entity | Rules |
+|---|---|
+| All | Primary key not null and correctly typed; no duplicate primary keys (first occurrence kept) |
+| OrderDetails | `UnitPrice ≥ 0`, `Quantity > 0`, `0 ≤ Discount ≤ 1` |
+| Orders | Dates between 1900-01-01 and today; `Freight ≥ 0`; `TerritoryID` is 5 digits; *(W)* `RequiredDate ≥ OrderDate`; *(W)* `ShippedDate ≥ OrderDate` |
+| Products | `UnitPrice ≥ 0`; stock/order/reorder levels ≥ 0 |
+| Employees | Birth/hire dates in range; *(W)* `BirthDate < HireDate` |
+| Territories | `TerritoryID` is 5 digits; `RegionID > 0` |
+| Names | Category, company, product, region and territory names are non-empty |
+
+<!-- TODO(narvardanyan): replace with the final rules table from validators.py. -->
+
+---
+
+## 7. Audit schema and example queries
+
+| Table | Purpose | Key columns |
+|---|---|---|
+| `audit.pipeline_runs` | One row per run | `execution_id` (PK, UUID), `start_date_param`, `end_date_param`, `started_at`, `ended_at`, `status` (RUNNING / SUCCESS / FAILED), `error_message` |
+| `audit.task_logs` | One row per task (per staging table for load/validate) | `task_log_id` (PK), `execution_id` (FK), `task_name`, `source_table`, `target_table`, `started_at`, `ended_at`, `rows_read`, `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_quarantined`, `status` (RUNNING / SUCCESS / FAILED / SKIPPED), `error_message` |
+| `audit.validation_errors` | Field-level validation failures and the quarantine copy of each row | `execution_id`, `staging_table`, `staging_raw_id_sk`, `record_key`, `field_name`, `error_message`, `severity`, `row_payload` (JSON) |
+
+```sql
+-- latest runs
+SELECT TOP 10 * FROM ORDER_DDS.audit.pipeline_runs ORDER BY started_at DESC;
+
+-- what each task did in the latest run
+SELECT t.task_name, t.status, t.rows_read, t.rows_inserted, t.rows_updated, t.rows_deleted, t.rows_quarantined,
+       DATEDIFF(MILLISECOND, t.started_at, t.ended_at) AS duration_ms
+FROM ORDER_DDS.audit.task_logs t
+WHERE t.execution_id = (SELECT TOP 1 execution_id FROM ORDER_DDS.audit.pipeline_runs ORDER BY started_at DESC)
+ORDER BY t.task_log_id;
+
+-- failed runs and why
+SELECT execution_id, started_at, error_message FROM ORDER_DDS.audit.pipeline_runs WHERE status = 'FAILED';
+
+-- quarantined / warned rows of a run
+SELECT staging_table, staging_raw_id_sk, field_name, severity, error_message
+FROM ORDER_DDS.audit.validation_errors WHERE execution_id = '<execution_id>';
+
+-- rows that could not enter the fact table
+SELECT OrderID_NK, ProductID_NK, error_reason FROM ORDER_DDS.dbo.fact_error;
+```
+
+---
+
+## 8. Logging
+
+`logger.py` writes to the console and to `logs/logs_dimensional_data_pipeline.txt`. Every line carries the run's `execution_id`:
+
+```
+2026-12-13 14:02:11,512 | INFO     | 3f2a6c1e-...-c9 | tasks | update_dim_customers finished: inserted=91 updated=0 deleted=0
+```
+
+<!-- TODO(RobertSarinyan): replace with real lines from a run. -->
+
+---
+
+## 9. Testing
+
+```bash
+pytest -m "not integration" -v     # unit tests: no database needed (pyodbc and file system are mocked)
+pytest -m integration -v           # end-to-end tests: needs `docker compose up -d` and MSSQL_SA_PASSWORD
+pytest -v                          # everything
+```
+
+| File | Covers |
+|---|---|
+| `tests/test_utils.py` | Reading SQL files, config parsing (including empty/missing configs), connection strings, UUIDs, query rendering; `FileNotFoundError` / `pyodbc.Error` paths |
+| `tests/test_tasks.py` | Commit on success, rollback on `pyodbc.Error`, audit logging, parameter passing, null parameters |
+| `tests/test_validators.py` | Pydantic models accept valid rows and reject bad types, missing keys and out-of-range values; quarantine vs. halt |
+| `tests/test_flow.py` | Orchestration gating: downstream tasks are skipped when an upstream task returns `{'success': False}` |
+| `tests/test_integration.py` | Against the Docker database: SCD1 overwrite/delete, SCD2 versions, SCD3 current→prior and delete, SCD4 history, fact load and date window, fact_error routing and clean-up, validation quarantine/halt, audit entries, idempotent re-runs (dimension, fact and full flow) |
+
+> **Warning:** the integration tests wipe ORDER_DDS (staging, dimensions, facts, audit) before each test. They are skipped automatically when the database is not reachable.
+
+---
+
+## 10. Design decisions
+
+- **Staging is TRUNCATE + INSERT.** This resets the IDENTITY, so `staging_raw_id_sk` values are reproducible and re-runs are idempotent.
+- **Snowflaked references use natural keys.** `DimProducts.CategoryID_NK`/`SupplierID_NK`, `DimTerritories.RegionID_NK` and `DimEmployees.ReportsTo_NK` are stored as natural keys, because the referenced dimensions are hard-deleted (SCD1/SCD3 with delete) or versioned (SCD4).
+- **No FK constraints from FactOrders to the dimensions.** "With delete" dimensions are hard-deleted, which FK constraints would block. Referential integrity is enforced by the pipeline instead: rows whose keys don't resolve go to `fact_error`.
+- **SCD2 lookup uses the current row.** FactOrders points to the dimension row that was current when the fact was loaded (`IsCurrent = 1`).
+- **Freight** is an order-level amount and repeats on every order line. Aggregate it per order, not per line.
+- **`TerritoryID` is a 5-character string.** It is zero-padded on load (`1581` → `01581`) so it joins to Orders.
+- **Transactions are owned by Python.** Each task runs in one transaction and rolls back on error. Audit rows are committed separately, so failures are still recorded.
+- **`QUOTED_IDENTIFIER ON`** is required by the filtered SCD2 indexes and the computed `SalesAmount` column. The DDL sets it, and `init_db.sh` runs `sqlcmd -I`.
+
+<!-- TODO(StepanTitanyan): add 2–3 lines on how each SCD script detects changes (EXCEPT pattern, durable keys). -->
+<!-- TODO(HakobyanShushanna): add notes on the fact MERGE, the date window and fact_error clean-up. -->
+
+---
+
+## 11. Repository layout
+
+```
+README.md  main.py  utils.py  logger.py  sql_server_config.cfg  requirements.txt  pytest.ini  raw_data_source.xlsx
+docker/                     docker-compose.yml  init_db.sh  .env.example
+infrastructure_initiation/  dimensional_db_creation.sql  staging_raw_table_creation.sql  dimensional_db_table_creation.sql
+pipeline_dimensional_data/  config.py  flow.py  tasks.py  validators.py  staging_loader.py
+pipeline_dimensional_data/queries/
+                            update_dim_{categories,customers,employees,products,region,shippers,suppliers,territories}.sql
+                            update_fact.sql  update_fact_error.sql
+logs/                       logs_dimensional_data_pipeline.txt
+tests/                      conftest.py  test_utils.py  test_validators.py  test_tasks.py  test_flow.py  test_integration.py
+```
+
+---
+
+## 12. Team
+
+| Member | Contribution |
+|---|---|
+| [haykdaghunts](https://github.com/haykdaghunts) | Docker setup, DDL (staging, dimensional, audit), integration tests, README |
+| [RobertSarinyan](https://github.com/RobertSarinyan) | utils, logger, config, DimensionalDataFlow orchestration, CLI, unit tests |
+| [narvardanyan](https://github.com/narvardanyan) | Excel → staging loader, Pydantic validators, validator tests |
+| [StepanTitanyan](https://github.com/StepanTitanyan) | Dimension SCD scripts (SCD1 / SCD1+delete / SCD2 / SCD3+delete / SCD4) |
+| [HakobyanShushanna](https://github.com/HakobyanShushanna) | Fact and fact_error scripts, pipeline tasks and audit logging, task tests |
