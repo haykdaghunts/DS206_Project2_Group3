@@ -203,7 +203,7 @@ def test_scd1_update_overwrites_in_place(modules, db, task_conn, execution_id):
     result = run_dim(modules, task_conn, execution_id, "update_dim_categories")
 
     assert result["rows_updated"] == 1
-    assert rows(db, "SELECT CategoryID_SK, CategoryName FROM ORDER_DDS.dbo.DimCategories WHERE CategoryID_NK = 1") == [(sk_before, "Drinks")]
+    assert [tuple(r) for r in rows(db, "SELECT CategoryID_SK, CategoryName FROM ORDER_DDS.dbo.DimCategories WHERE CategoryID_NK = 1")] == [(sk_before, "Drinks")]
 
 
 def test_scd1_with_delete_removes_row(modules, db, task_conn, execution_id):
@@ -288,7 +288,7 @@ def test_scd4_moves_old_version_to_history(modules, db, task_conn, execution_id)
     db.cursor().execute("UPDATE ORDER_DDS.dbo.staging_raw_Suppliers SET Phone = '(171) 555-9999' WHERE SupplierID = 1")
     run_dim(modules, task_conn, execution_id, "update_dim_suppliers")
 
-    assert rows(db, "SELECT SupplierID_SK, Phone FROM ORDER_DDS.dbo.DimSuppliers WHERE SupplierID_NK = 1") == [(durable_sk, "(171) 555-9999")]
+    assert [tuple(r) for r in rows(db, "SELECT SupplierID_SK, Phone FROM ORDER_DDS.dbo.DimSuppliers WHERE SupplierID_NK = 1")] == [(durable_sk, "(171) 555-9999")]
     history = rows(db, "SELECT SupplierID_SK, Phone, ValidTo, ChangeType FROM ORDER_DDS.dbo.DimSuppliers_History WHERE SupplierID_NK = 1")
     assert len(history) == 1
     assert history[0].SupplierID_SK == durable_sk
@@ -340,7 +340,7 @@ def test_fact_respects_date_window(modules, db, task_conn, execution_id):
     run_all_dims(modules, task_conn, execution_id)
     run_facts(modules, task_conn, execution_id, "1997-01-01", "1997-01-31")
 
-    assert rows(db, "SELECT DISTINCT OrderID_NK FROM ORDER_DDS.dbo.FactOrders") == [(10248,)]
+    assert [tuple(r) for r in rows(db, "SELECT DISTINCT OrderID_NK FROM ORDER_DDS.dbo.FactOrders")] == [(10248,)]
     assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.dbo.FactOrders") == 2
 
 

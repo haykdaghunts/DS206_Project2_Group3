@@ -555,3 +555,6 @@ def test_loader_on_real_excel_file():
         "staging_raw_Region": 4, "staging_raw_Shippers": 3, "staging_raw_Suppliers": 29,
         "staging_raw_Territories": 53,
     }
+    # Discount is DECIMAL(5,4): SQL Server rejects values with more decimal places
+    lines = inserted_rows(conn.cursor.return_value, "staging_raw_OrderDetails")
+    assert all(row[4].as_tuple().exponent >= -4 for row in lines)
