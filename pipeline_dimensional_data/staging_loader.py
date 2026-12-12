@@ -137,7 +137,8 @@ def _to_decimal(value: Any) -> Decimal | None:
     """Convert to Decimal via str(), so 0.15 stays exactly 0.15 in DECIMAL columns."""
     if _is_missing(value):
         return None
-    return Decimal(str(value))
+    # Excel stores some values as floats (0.05000000074505806); every DECIMAL column has 4 places
+    return Decimal(str(value)).quantize(Decimal("0.0001"))
 
 
 def _to_datetime(value: Any) -> dt.datetime | None:
