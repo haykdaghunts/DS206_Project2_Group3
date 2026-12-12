@@ -15,3 +15,6 @@ venv/
 
 # Course materials (not part of the repo)
 *.pdf
+
+# Docker secrets
+docker/.env
