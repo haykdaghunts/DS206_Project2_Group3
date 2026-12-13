@@ -80,18 +80,19 @@ Every task returns `{'success': True/False, ...}`. If a task fails, its transact
 | `DimShippers` | SCD1 | Overwrite in place |
 | `DimSuppliers` | SCD4 | `DimSuppliers` holds only the current version; the previous version (or a deleted row) is moved to `DimSuppliers_History` with `ValidFrom`/`ValidTo`/`ChangeType` |
 | `DimTerritories` | SCD3 with delete | `TerritoryDescription` is tracked as `_Current` and `_Prior` (+ `_ChangedAt`); deleted from the source → deleted |
-| `FactOrders` | Snapshot | Grain: one order line (OrderID, ProductID). MERGE for the requested date window; never deletes |
+| `FactOrders` | Snapshot | One row per order and product. Reconciles corrected lines within the requested order dates. Keeps the last good snapshot when a correction cannot be applied safely. |
 | `fact_error` | — | Order lines in the window whose order, customer, product, employee, shipper or territory key does not resolve, with an `error_reason`. One row per order line (`OrderID_NK`, `ProductID_NK`) |
 | `Dim_SOR` | — | System of record: one row per staging raw table (`SOR_SK`, `staging_raw_table_name`) |
 
 Common columns:
-- **Every dimension:** `{X}ID_SK` (surrogate key from a `SEQUENCE`), `{X}ID_NK` (natural key), `SOR_SK` (FK to `Dim_SOR`) and `staging_raw_id_nk` (the `staging_raw_id_sk` of the source row).
-- **FactOrders:** also carries `SOR_SK`, `staging_raw_id_sk` and the `execution_id` of the run that loaded it.
+- Each dimension has a sequence-generated surrogate key, its natural key, `SOR_SK`, `staging_raw_id_nk` and `source_execution_id`. The last three identify the row in `audit.source_rows`.
+- `FactOrders` uses `SOR_SK`, `staging_raw_id_sk` and `execution_id` to identify the source of its last change. `fact_error` uses `staging_raw_id` for the row number.
 
 The DDL lives in `infrastructure_initiation/`:
 - `dimensional_db_creation.sql`: the ORDER_DDS database
 - `staging_raw_table_creation.sql`: the 10 staging tables
 - `dimensional_db_table_creation.sql`: sequences, Dim_SOR, dimensions, fact, fact_error and the audit schema (every dimension, `FactOrders` and `fact_error` take their surrogate key from a `SEQUENCE`)
+- Run `ensure_schema.sql` last while connected to `ORDER_DDS`. It checks the base objects and adds the row map, dimension lineage columns, archive tables and views.
 
 ---
 
@@ -119,8 +120,9 @@ docker compose logs db-init     # should end with: ORDER_DDS initialized success
 cd ..
 ```
 - `sqlserver` runs SQL Server 2022 with a healthcheck. Data persists in the `mssql_data` volume.
-- `db-init` is a one-shot container. It waits for SQL Server, then `docker/init_db.sh` runs the three `infrastructure_initiation/` scripts in order. It skips them if ORDER_DDS is already fully built.
-- Clean rebuild: `docker compose down -v && docker compose up -d`
+- For a new database, `db-init` runs the three base scripts and then `ensure_schema.sql`. For an existing database it only runs the checks and additive updates. The CLI runs the same checks under its session lock before touching staging.
+- The update adds source tracking and historical employee and territory lookups. On the first full run, existing rows can show metadata updates even when sales are unchanged. Older, already expired versions have no recorded run ID. Missing base tables or sequences cause initialization to stop for review. Back up the database before any manual rebuild.
+- Only for a disposable database, `docker compose down -v && docker compose up -d` deletes its data volume and rebuilds from scratch.
 - Stop without losing data: `docker compose down`
 
 ### 3.3 Python environment
@@ -156,6 +158,8 @@ The password is never committed. Values can be overridden with environment varia
 | `DB_USER` | `UID` | `sa` |
 
 An environment variable, when set, takes precedence over the value in the file. A missing file, a missing `[ORDER_DDS]` section, or an empty `Driver`/`Server`/`Database` stops the run with a clear `ValueError`.
+
+For a local Power BI refresh, match the Docker host port, Python server and report source. The Docker default is `1433`. The group report was set up with `localhost,1434`. For that setup, set `MSSQL_PORT=1434` in `docker/.env` and run `$env:DB_SERVER = "localhost,1434"` in PowerShell. If using a different port, select **File → Options and settings → Data source settings → Change Source** in Power BI Desktop and use the matching server with database `ORDER_DDS`. After the full pipeline succeeds, use **Home → Refresh**.
 
 Pipeline settings live in `pipeline_dimensional_data/config.py`: paths, database/schema names, the sheet → staging table map, the dimension order and the validation halt threshold.
 
@@ -221,11 +225,12 @@ main.py: error: --start_date must be on or before --end_date
 | Entity | Rules |
 |---|---|
 | All | Primary key not null and correctly typed; no duplicate primary keys. The first *valid* occurrence is kept: an invalid row is quarantined for its own error and does not make a later valid row a duplicate. Text keys are compared like SQL Server does, case-insensitive and ignoring trailing spaces, so `ALFKI` and `alfki` are duplicates |
-| References | *(W)* `Products.SupplierID`, `Products.CategoryID`, `Territories.RegionID` and `Employees.ReportsTo` must exist in their staging table. These relationships from Table 2 are not checked by `fact_error`, because no fact row goes through them. Unresolved order keys are routed to `fact_error` instead |
-| OrderDetails | `UnitPrice ≥ 0`, `Quantity > 0`, `0 ≤ Discount ≤ 1` |
+| References | *(W)* `Products.SupplierID`, `Products.CategoryID`, `Territories.RegionID` and `Employees.ReportsTo` must exist among the valid, deduplicated rows of their staging table. These relationships from Table 2 are not checked by `fact_error`, because no fact row goes through them. Unresolved order keys are routed to `fact_error` instead |
+| OrderDetails | `UnitPrice > 0`, `Quantity > 0`, `0 ≤ Discount ≤ 1` |
 | Orders | `OrderDate` and `ShippedDate` between 1900-01-01 and today (`ShippedDate` may be NULL = not shipped); `RequiredDate` between 1900-01-01 and one year from today, so open orders are allowed; `Freight ≥ 0`; `TerritoryID` is 5 digits; *(W)* `RequiredDate ≥ OrderDate`; *(W)* `ShippedDate ≥ OrderDate` |
-| Products | `UnitPrice ≥ 0`; stock/order/reorder levels ≥ 0 |
+| Products | `UnitPrice > 0`; stock/order/reorder levels ≥ 0 |
 | Employees | Birth/hire dates in range; *(W)* `BirthDate < HireDate` |
+| Decimal precision | Check for invalid values that rounding to four decimals would hide. These and unparseable values halt the load with a sheet, Excel row and column. Ordinary Excel floating-point noise is rounded. |
 | Dates (loader) | A date cell without date formatting arrives as an Excel serial number (e.g. `45000`). The loader converts it to the real date (2023-03-15) instead of reading it as 1970-01-01, and the 1900–today range check then applies |
 | Territories | `TerritoryID` is 5 digits; `RegionID > 0` |
 | Names | Category, company, product, region and territory names are non-empty |
@@ -239,17 +244,21 @@ main.py: error: --start_date must be on or before --end_date
 |---|---|---|
 | `audit.pipeline_runs` | One row per run | `execution_id` (PK, UUID), `start_date_param`, `end_date_param`, `started_at`, `ended_at`, `status` (RUNNING / SUCCESS / FAILED), `error_message` |
 | `audit.task_logs` | One row per task (per staging table for load/validate) | `task_log_id` (PK), `execution_id` (FK), `task_name`, `source_table`, `target_table`, `started_at`, `ended_at`, `rows_read`, `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_quarantined`, `status` (RUNNING / SUCCESS / FAILED / SKIPPED), `error_message` |
+| `audit.source_rows` | One natural key per input row, including quarantined rows | `execution_id`, `SOR_SK`, `staging_raw_id_sk`, `record_key` |
 | `audit.validation_errors` | Field-level validation failures and the quarantine copy of each row | `execution_id`, `staging_table`, `staging_raw_id_sk`, `record_key`, `field_name`, `error_message`, `severity`, `row_payload` (JSON) |
 
 ```sql
--- latest runs
-SELECT TOP 10 * FROM ORDER_DDS.audit.pipeline_runs ORDER BY started_at DESC;
+-- Latest runs with task records, even if older timestamps were local time.
+SELECT TOP 10 P.* FROM ORDER_DDS.audit.pipeline_runs P
+JOIN (SELECT execution_id, MAX(task_log_id) AS last_task_id
+      FROM ORDER_DDS.audit.task_logs GROUP BY execution_id) T ON T.execution_id = P.execution_id
+ORDER BY T.last_task_id DESC;
 
 -- what each task did in the latest run
 SELECT t.task_name, t.status, t.rows_read, t.rows_inserted, t.rows_updated, t.rows_deleted, t.rows_quarantined,
        DATEDIFF(MILLISECOND, t.started_at, t.ended_at) AS duration_ms
 FROM ORDER_DDS.audit.task_logs t
-WHERE t.execution_id = (SELECT TOP 1 execution_id FROM ORDER_DDS.audit.pipeline_runs ORDER BY started_at DESC)
+WHERE t.execution_id = (SELECT TOP 1 execution_id FROM ORDER_DDS.audit.task_logs ORDER BY task_log_id DESC)
 ORDER BY t.task_log_id;
 
 -- failed runs and why
@@ -259,21 +268,29 @@ SELECT execution_id, started_at, error_message FROM ORDER_DDS.audit.pipeline_run
 SELECT staging_table, staging_raw_id_sk, field_name, severity, error_message
 FROM ORDER_DDS.audit.validation_errors WHERE execution_id = '<execution_id>';
 
--- rows that could not enter the fact table
+-- unresolved or deferred lines, including rejected corrections to existing facts
 SELECT OrderID_NK, ProductID_NK, error_reason FROM ORDER_DDS.dbo.fact_error;
 
--- fact rows whose employee or territory was later hard-deleted (SCD1/SCD3 "with delete")
-SELECT F.OrderID_NK, F.ProductID_NK,
-       CASE WHEN E.EmployeeID_SK IS NULL THEN 'employee deleted' ELSE 'territory deleted' END AS issue
+-- Historical joins include archived members. This check should return no rows.
+SELECT F.OrderID_NK, F.ProductID_NK
 FROM ORDER_DDS.dbo.FactOrders F
-LEFT JOIN ORDER_DDS.dbo.DimEmployees   E ON E.EmployeeID_SK  = F.EmployeeID_SK
-LEFT JOIN ORDER_DDS.dbo.DimTerritories T ON T.TerritoryID_SK = F.TerritoryID_SK
+LEFT JOIN ORDER_DDS.dbo.DimEmployees_All E ON E.EmployeeID_SK = F.EmployeeID_SK
+LEFT JOIN ORDER_DDS.dbo.DimTerritories_All T ON T.TerritoryID_SK = F.TerritoryID_SK
 WHERE E.EmployeeID_SK IS NULL OR T.TerritoryID_SK IS NULL;
+
+-- Follow a fact back to its row even after the next workbook is reordered.
+SELECT F.OrderID_NK, F.ProductID_NK, R.execution_id, R.staging_raw_id_sk, R.record_key
+FROM ORDER_DDS.dbo.FactOrders F
+JOIN ORDER_DDS.audit.source_rows R ON R.execution_id = F.execution_id
+ AND R.SOR_SK = F.SOR_SK AND R.staging_raw_id_sk = F.staging_raw_id_sk
+WHERE F.OrderID_NK = 10248;
 ```
 
-A task writes its SUCCESS row to `audit.task_logs` in the same transaction as its data changes. If that audit row cannot be written, the task is rolled back and fails. A run can therefore never be marked SUCCESS with audit rows missing.
+Each task commits its changes and all of its success records together. This includes the ten per-table records for each staging step. A deliberate validation halt commits diagnostics without deleting staging rows. A database failure rolls back the task before a separate failure audit is attempted. Earlier completed tasks stay committed.
 
-**One run at a time.** A run takes an exclusive SQL Server application lock (`sp_getapplock`, owned by its connection) before it registers itself. A second run started at the same time fails with "Another pipeline run is in progress" and does not touch staging. The lock disappears with the connection, even if the process is killed. The next run then marks any run left `RUNNING` as `FAILED` ("Run stopped before it finished").
+New database audit timestamps use UTC. Existing timestamps are left as recorded. Use the execution ID printed by the CLI, or the task log sequence, to identify a run across the upgrade. The text log uses the machine's local clock.
+
+**One run at a time.** A run takes an exclusive SQL Server application lock (`sp_getapplock`, owned by its connection) before it registers itself. A second run started at the same time fails with "Another pipeline run is in progress" and does not touch staging. The flow calls `sp_releaseapplock` before returning the session to the ODBC pool, including on failure. SQL Server also releases the lock when the physical session ends. The next run then marks any run left `RUNNING` as `FAILED` ("Run stopped before it finished").
 
 ---
 
@@ -294,6 +311,8 @@ Format: `timestamp | level | execution_id | module | message`. Lines from the co
 2026-12-13 12:32:46,880 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
 ```
 
+These example logs predate the shared fact query. The current `update_fact_error` task counts all candidate lines read, including resolved ones. A clean full run now reports 2,155 lines read and zero errors.
+
 The second run (different `execution_id`) reloads staging but changes nothing in the dimensions or the fact table, which shows that reruns are idempotent.
 
 ---
@@ -312,7 +331,7 @@ ALLOW_DB_WIPE=1 pytest -v                       # everything
 | `tests/test_tasks.py` | Commit on success, rollback on `pyodbc.Error`, audit logging, parameter passing, null parameters |
 | `tests/test_validators.py` | Pydantic models accept valid rows and reject bad types, missing keys and out-of-range values; quarantine vs. halt |
 | `tests/test_flow.py` | Orchestration gating: downstream tasks are skipped when an upstream task returns `{'success': False}` |
-| `tests/test_integration.py` | Against the Docker database: SCD1 overwrite/delete, SCD2 versions, SCD3 current→prior and delete, SCD4 history, fact load and date window, fact_error routing and clean-up, validation quarantine/halt, audit entries, idempotent re-runs (dimension, fact and full flow) |
+| `tests/test_integration.py` | Against the Docker database: SCD1 overwrite/delete, SCD2 versions, SCD3 current→prior and delete, SCD4 history, fact load and date window, fact_error routing and clean-up, validation quarantine/halt, audit entries, idempotent re-runs, rejected audit writes, order corrections, archived keys, pooled sessions and reordered source rows |
 
 > **Warning:** the integration tests wipe ORDER_DDS (staging, dimensions, facts, audit) before each test. They only run when `ALLOW_DB_WIPE=1` is set, so a plain `pytest` never empties a database that a dashboard is reading. Run `python main.py ...` again afterwards to reload the data. They are also skipped when the database is not reachable.
 
@@ -320,22 +339,22 @@ ALLOW_DB_WIPE=1 pytest -v                       # everything
 
 ## 10. Design decisions
 
-- **Staging is TRUNCATE + INSERT.** This resets the IDENTITY, so `staging_raw_id_sk` values are reproducible and re-runs are idempotent.
+- Reloading staging resets its identity values. The pipeline records each batch's natural keys in `audit.source_rows`. Reordering a workbook updates current row references without creating new SCD2 or SCD4 business versions. Always include the run and source table when tracing a staging row.
 - **Snowflaked references use natural keys.** `DimProducts.CategoryID_NK`/`SupplierID_NK`, `DimTerritories.RegionID_NK` and `DimEmployees.ReportsTo_NK` are stored as natural keys, because the referenced dimensions are hard-deleted (SCD1/SCD3 with delete) or versioned (SCD4).
 - **No FK constraints from FactOrders to the dimensions.** "With delete" dimensions are hard-deleted, which FK constraints would block. Referential integrity is enforced by the pipeline instead: rows whose keys don't resolve go to `fact_error`.
-- **SCD2 lookup uses the current row.** FactOrders points to the dimension row that was current when the fact was loaded (`IsCurrent = 1`). A later SCD2 change does not re-point existing fact rows, so history is preserved. The customer key changes only if the order itself is corrected in the source to name a different customer.
-- **Hard deletes and the fact.** When an employee or territory is deleted (SCD1/SCD3 with delete), fact rows already loaded keep the old surrogate key. The fact is a snapshot, so loaded rows are not removed, and this is why there are no FK constraints. New order lines for that key go to `fact_error`. The audit query in section 7 lists the affected fact rows. On the current dataset there are none.
-- **fact_error is keyed on the order line.** `staging_raw_id` is reassigned on every staging reload, so it is stored for lineage but is not the key. An error row is removed once its line loads into the fact. It is also removed when the line leaves the source: deleted from the workbook, or quarantined, in which case `audit.validation_errors` keeps the record. Only rows inside the run's date window, or orphan lines, are cleaned.
+- **SCD2 lookup uses the current row.** FactOrders points to the dimension row that was current when the fact was loaded (`IsCurrent = 1`). A later SCD2 change does not re-point existing fact rows, so history is preserved. Additional and replacement lines inherit the original customer version for that order. A correction to a different customer uses that customer's current key.
+- Deleting an employee or territory moves its attributes into `DimEmployees_Archive` or `DimTerritories_Archive` in the same transaction. Join historical sales to `DimEmployees_All` and `DimTerritories_All` by surrogate key. The views flag archived rows with `is_deleted`. Current order lookups use the active tables only. The archive cannot recover attributes deleted before this upgrade.
+- `fact_error` uses the order and product IDs. An existing good fact can coexist with an error for a rejected correction. The error clears when the attempted line resolves or is removed in scope. Quarantined headers use the original date and reason from this run's validation record. Orphans with no recoverable date are considered on every run.
 - **Freight** is an order-level amount and repeats on every order line. Aggregate it per order, not per line.
 - **`TerritoryID` is a 5-character string.** It is zero-padded on load (`1581` → `01581`) so it joins to Orders.
-- **Transactions are owned by Python.** Each task runs in one transaction and rolls back on error. A SUCCESS audit row is committed together with the task's changes. A FAILED row is committed separately after the rollback, so failures are still recorded.
+- Python commits one task at a time. The loader and validator accept `commit=False` so the calling task can include its audit writes in the transaction.
 - **`QUOTED_IDENTIFIER ON`** is required by the filtered SCD2 indexes and the computed `SalesAmount` column. The DDL sets it, and `init_db.sh` runs `sqlcmd -I`.
 
 - **Change detection in the SCD scripts.** Each script compares the staging row with the dimension row using `EXISTS (SELECT src... EXCEPT SELECT dst...)`. This treats NULLs as equal and needs no column-by-column `OR` chain. Text columns are compared with `COLLATE Latin1_General_100_BIN2`, so a case-only correction counts as a change. A rerun with unchanged data therefore updates nothing.
 - **Durable keys.** SCD2 dimensions get a new `{X}ID_SK` for each version, while `{X}ID_Durable_SK` stays the same across versions of one entity. SCD4 keeps one current row in `DimSuppliers`; the old values go to `DimSuppliers_History` under the same `SupplierID_SK`.
-- **Quarantined rows are not deletions.** The "with delete" scripts skip rows that validation quarantined in the same run (looked up in `audit.validation_errors`), so a bad source row never deletes a good dimension row.
-- **Fact MERGE and date window.** `update_fact.sql` merges order lines whose `OrderDate` falls between `start_date` and `end_date` (inclusive) and whose keys all resolve. It inserts new lines and updates changed measures, but never deletes (snapshot). Lines outside the window are left untouched.
-- **fact_error clean-up.** `update_fact_error.sql` records the unresolved lines of the window with a readable `error_reason` (e.g. `Invalid CustomerID 'ZZZZZ'; `). It removes an error once the line loads into the fact or leaves the source.
+- A quarantined dimension row protects the corresponding key from deletion. If its key is unusable, deletions for that dimension wait for a reliable snapshot.
+- The current source order date determines the inclusive window. A complete order with at least one valid line replaces superseded product keys and reports the deletion count. A missing header or an order with no remaining details never triggers a blanket delete. A source with omitted valid lines and no validation errors is treated as a correction, so use the full workbook.
+- Both fact tasks use `fact_source.sql` to check the same attempted lines. If a rejected detail would leave an old line behind, the pipeline defers changes to its siblings and explains why in `fact_error`. This preserves a consistent customer and shipping state. Valid lines on new orders can load independently.
 - **One run at a time.** See section 7: an application lock prevents two runs from loading staging at once, and runs left `RUNNING` by a killed process are closed as `FAILED`.
 
 ---
@@ -345,11 +364,11 @@ ALLOW_DB_WIPE=1 pytest -v                       # everything
 ```
 README.md  main.py  utils.py  logger.py  sql_server_config.cfg  requirements.txt  pytest.ini  raw_data_source.xlsx
 docker/                     docker-compose.yml  init_db.sh  .env.example
-infrastructure_initiation/  dimensional_db_creation.sql  staging_raw_table_creation.sql  dimensional_db_table_creation.sql
+infrastructure_initiation/  dimensional_db_creation.sql  staging_raw_table_creation.sql  dimensional_db_table_creation.sql  ensure_schema.sql
 pipeline_dimensional_data/  config.py  flow.py  tasks.py  validators.py  staging_loader.py
 pipeline_dimensional_data/queries/
                             update_dim_{categories,customers,employees,products,region,shippers,suppliers,territories}.sql
-                            update_fact.sql  update_fact_error.sql
+                            fact_source.sql  update_fact.sql  update_fact_error.sql
 logs/                       logs_dimensional_data_pipeline.txt
 tests/                      conftest.py  test_utils.py  test_validators.py  test_tasks.py  test_flow.py  test_integration.py
 ```

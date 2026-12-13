@@ -23,7 +23,8 @@ def mock_tasks(monkeypatch):
         "task_update_fact",
         "task_update_fact_error",
     )
-    tasks = Mock(spec=["start_pipeline_run", "end_pipeline_run", "log_task", *task_functions])
+    tasks = Mock(spec=["start_pipeline_run", "end_pipeline_run", "release_pipeline_lock",
+                       "utc_now", "log_task", *task_functions])
     for name in task_functions:
         getattr(tasks, name).return_value = {"success": True, "rows_read": 1}
     monkeypatch.setattr(pipeline_dimensional_data, "tasks", tasks, raising=False)
@@ -85,6 +86,7 @@ def test_exec_runs_tasks_in_order_with_one_execution_id(
         call.task_update_fact(mock_conn, execution_id, start_date, end_date, pipeline.logger),
         call.task_update_fact_error(mock_conn, execution_id, start_date, end_date, pipeline.logger),
         call.end_pipeline_run(mock_conn, execution_id, "SUCCESS", None),
+        call.release_pipeline_lock(mock_conn),
     ]
     mock_conn.close.assert_called_once_with()
 
@@ -204,6 +206,7 @@ def test_exec_closes_connection_when_run_registration_fails(
     assert result["tasks"] == {}
     mock_tasks.task_load_staging.assert_not_called()
     mock_tasks.end_pipeline_run.assert_not_called()
+    mock_tasks.release_pipeline_lock.assert_called_once_with(mock_conn)
     mock_conn.close.assert_called_once_with()
 
 
@@ -234,6 +237,7 @@ def test_exec_closes_connection_when_audit_finalization_fails(
 
     assert result["success"] is False
     assert len(result["tasks"]) == len(TASK_NAMES)
+    mock_tasks.release_pipeline_lock.assert_called_once_with(mock_conn)
     mock_conn.close.assert_called_once_with()
 
 

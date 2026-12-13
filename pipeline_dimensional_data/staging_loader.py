@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import numbers
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -135,12 +135,29 @@ def _to_str(value: Any) -> str | None:
     return str(value).replace(_EXCEL_CR, "")
 
 
-def _to_decimal(value: Any) -> Decimal | None:
+def _to_decimal(value: Any, column: str = "") -> Decimal | None:
     """Convert to Decimal via str(), so 0.15 stays exactly 0.15 in DECIMAL columns."""
     if _is_missing(value):
         return None
     # Excel stores some values as floats (0.05000000074505806); every DECIMAL column has 4 places
-    return Decimal(str(value)).quantize(Decimal("0.0001"))
+    try:
+        raw = Decimal(str(value))
+        if not raw.is_finite():
+            raise ValueError(f"not a finite decimal: {value!r}")
+        rounded = raw.quantize(Decimal("0.0001"))
+    except DecimalException as exc:
+        raise ValueError(f"invalid decimal: {value!r}") from exc
+
+    # Leave representable violations to Pydantic. Never let SQL precision turn
+    # an out-of-range source value into a valid boundary value.
+    if (raw < 0 and rounded == 0) or (column == "Discount" and raw > 1 and rounded == 1):
+        raise ValueError(f"out of range before rounding: {value!r}")
+    if column == "UnitPrice" and raw > 0 and rounded == 0:
+        raise ValueError(f"price is too small for four decimal places: {value!r}")
+    limit = 10 if column == "Discount" else 10**15
+    if abs(rounded) >= limit:
+        raise ValueError(f"value exceeds staging precision: {value!r}")
+    return rounded
 
 
 # Day 0 of Excel's date serial numbers (Excel counts 1900 as a leap year, hence the 30th).
@@ -183,10 +200,14 @@ def _to_bool(value: Any) -> bool | None:
 _CONVERTERS: Dict[str, Callable[[Any], Any]] = {
     "int": _to_int,
     "str": _to_str,
-    "decimal": _to_decimal,
     "datetime": _to_datetime,
     "bool": _to_bool,
 }
+
+
+def _territory_code(value: Any) -> str | None:
+    code = (_to_str(value) or "").strip()
+    return code.zfill(5) if code else None
 
 
 def normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -206,9 +227,7 @@ def normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     """
     df = df.copy()
     if "TerritoryID" in df.columns:
-        df["TerritoryID"] = df["TerritoryID"].map(
-            lambda v: v if _is_missing(v) else _to_str(v).strip().zfill(5)
-        )
+        df["TerritoryID"] = df["TerritoryID"].map(_territory_code)
     if "CustomerID" in df.columns:
         df["CustomerID"] = df["CustomerID"].map(
             lambda v: v if _is_missing(v) else _to_str(v).strip()
@@ -243,7 +262,7 @@ def dataframe_to_rows(df: pd.DataFrame, columns: Sequence[Tuple[str, str]],
         converted = []
         for (col, kind), value in zip(columns, record):
             try:
-                converted.append(_CONVERTERS[kind](value))
+                converted.append(_to_decimal(value, col) if kind == "decimal" else _CONVERTERS[kind](value))
             except (TypeError, ValueError) as exc:
                 # position + 2: Excel row number (1-based, plus the header row)
                 raise ValueError(
@@ -302,7 +321,7 @@ def build_insert_query(table_name: str, columns: Sequence[Tuple[str, str]],
 
 
 def load_excel_to_staging(conn: pyodbc.Connection, excel_path: str,
-                          staging_tables: Dict[str, str]) -> Dict[str, int]:
+                          staging_tables: Dict[str, str], *, commit: bool = True) -> Dict[str, int]:
     """
     Loads every sheet of the source Excel file into its staging raw table.
 
@@ -313,6 +332,7 @@ def load_excel_to_staging(conn: pyodbc.Connection, excel_path: str,
     Args:
         conn (pyodbc.Connection): Open connection to ORDER_DDS.
         excel_path (str): Path of raw_data_source.xlsx.
+        commit: False when the calling task commits staging and audit rows together.
         staging_tables (Dict[str, str]): Sheet name -> staging table name,
             e.g. {'Orders': 'staging_raw_Orders', ...} (config.STAGING_TABLES).
 
@@ -347,9 +367,11 @@ def load_excel_to_staging(conn: pyodbc.Connection, excel_path: str,
                 cursor.executemany(build_insert_query(table_name, columns), rows)
             counts[table_name] = len(rows)
 
-        conn.commit()
+        if commit:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if commit:
+            conn.rollback()
         raise
     finally:
         cursor.close()

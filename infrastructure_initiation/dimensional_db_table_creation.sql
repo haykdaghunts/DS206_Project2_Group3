@@ -38,6 +38,11 @@ GO
 /* =========================================================================
    1. Drop existing objects (dependency order) so the script is re-runnable
    ========================================================================= */
+DROP VIEW IF EXISTS dbo.DimEmployees_All;
+DROP VIEW IF EXISTS dbo.DimTerritories_All;
+DROP TABLE IF EXISTS dbo.DimEmployees_Archive;
+DROP TABLE IF EXISTS dbo.DimTerritories_Archive;
+DROP TABLE IF EXISTS audit.source_rows;
 DROP TABLE IF EXISTS audit.validation_errors;
 DROP TABLE IF EXISTS audit.task_logs;
 DROP TABLE IF EXISTS audit.pipeline_runs;
@@ -138,7 +143,7 @@ CREATE TABLE dbo.DimCustomers (
     Country                 NVARCHAR(50) NULL,
     Phone                   NVARCHAR(30) NULL,
     Fax                     NVARCHAR(30) NULL,
-    ValidFrom               DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    ValidFrom               DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     ValidTo                 DATETIME2 NULL,
     IsCurrent               BIT NOT NULL DEFAULT 1,
     SOR_SK                  INT NOT NULL REFERENCES dbo.Dim_SOR (SOR_SK),
@@ -185,7 +190,7 @@ CREATE TABLE dbo.DimProducts (
     UnitsOnOrder            INT NULL,
     ReorderLevel            INT NULL,
     Discontinued            BIT NULL,
-    ValidFrom               DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    ValidFrom               DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     ValidTo                 DATETIME2 NULL,
     IsCurrent               BIT NOT NULL DEFAULT 1,
     SOR_SK                  INT NOT NULL REFERENCES dbo.Dim_SOR (SOR_SK),
@@ -230,7 +235,7 @@ CREATE TABLE dbo.DimSuppliers (
     Phone               NVARCHAR(30) NULL,
     Fax                 NVARCHAR(30) NULL,
     HomePage            NVARCHAR(MAX) NULL,
-    ValidFrom           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    ValidFrom           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     SOR_SK              INT NOT NULL REFERENCES dbo.Dim_SOR (SOR_SK),
     staging_raw_id_nk   INT NOT NULL
 );
@@ -298,7 +303,7 @@ CREATE TABLE dbo.FactOrders (
     SOR_SK              INT NOT NULL REFERENCES dbo.Dim_SOR (SOR_SK),
     staging_raw_id_sk   INT NOT NULL,           -- staging_raw_id_sk of the OrderDetails row
     execution_id        UNIQUEIDENTIFIER NOT NULL,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     CONSTRAINT UQ_FactOrders_OrderLine UNIQUE (OrderID_NK, ProductID_NK)
 );
 CREATE INDEX IX_FactOrders_OrderDate ON dbo.FactOrders (OrderDate);
@@ -322,7 +327,7 @@ CREATE TABLE dbo.fact_error (
     SOR_SK              INT NOT NULL REFERENCES dbo.Dim_SOR (SOR_SK),
     staging_raw_id      INT NOT NULL,           -- staging_raw_id_sk of the OrderDetails row (latest load)
     execution_id        UNIQUEIDENTIFIER NOT NULL,
-    logged_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    logged_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     -- one error row per order line; staging ids change between loads, so they are not the key
     CONSTRAINT UQ_fact_error_OrderLine UNIQUE (OrderID_NK, ProductID_NK)
 );
@@ -335,7 +340,7 @@ CREATE TABLE audit.pipeline_runs (
     execution_id        UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
     start_date_param    DATE NOT NULL,
     end_date_param      DATE NOT NULL,
-    started_at          DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    started_at          DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     ended_at            DATETIME2 NULL,
     status              NVARCHAR(10) NOT NULL
                         CHECK (status IN ('RUNNING', 'SUCCESS', 'FAILED')),
@@ -372,7 +377,7 @@ CREATE TABLE audit.validation_errors (
     error_message       NVARCHAR(1000) NOT NULL,
     severity            NVARCHAR(10) NOT NULL CHECK (severity IN ('CRITICAL', 'WARNING')),
     row_payload         NVARCHAR(MAX) NULL,
-    logged_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+    logged_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
 );
 CREATE INDEX IX_validation_errors_execution ON audit.validation_errors (execution_id);
 GO

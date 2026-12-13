@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Runs once per fresh volume: waits for SQL Server, then executes the DDL scripts
-# in infrastructure_initiation/ in dependency order. Skips if ORDER_DDS is already fully built
-# (the last table created by the DDL exists), so a half-finished init is retried.
+# Run the destructive base scripts only for a new database. Existing volumes
+# receive the same non-destructive schema checks and additions as the CLI.
 set -euo pipefail
 
 SQLCMD=/opt/mssql-tools18/bin/sqlcmd
@@ -26,15 +25,17 @@ for attempt in $(seq 1 60); do
   sleep 2
 done
 
-exists=$(run_sql -h -1 -W -Q "SET NOCOUNT ON; SELECT CASE WHEN OBJECT_ID('ORDER_DDS.audit.validation_errors') IS NULL THEN 0 ELSE 1 END" | tr -d '[:space:]')
-if [ "$exists" = "1" ]; then
-  echo "[init_db] ORDER_DDS already initialized; nothing to do. (Run 'docker compose down -v' for a clean rebuild.)"
-  exit 0
+exists=$(run_sql -h -1 -W -Q "SET NOCOUNT ON; SELECT CASE WHEN DB_ID('ORDER_DDS') IS NULL THEN 0 ELSE 1 END" | tr -d '[:space:]')
+if [ "$exists" = "0" ]; then
+  for script in dimensional_db_creation.sql staging_raw_table_creation.sql dimensional_db_table_creation.sql; do
+    echo "[init_db] Running ${script}..."
+    run_sql -i "${DDL_DIR}/${script}"
+  done
+elif [ "$exists" != "1" ]; then
+  echo "[init_db] Could not verify ORDER_DDS state. Stopping." >&2
+  exit 1
 fi
 
-for script in dimensional_db_creation.sql staging_raw_table_creation.sql dimensional_db_table_creation.sql; do
-  echo "[init_db] Running ${script}..."
-  run_sql -i "${DDL_DIR}/${script}"
-done
-
+echo "[init_db] Checking ORDER_DDS and applying additive updates..."
+run_sql -d ORDER_DDS -i "${DDL_DIR}/ensure_schema.sql"
 echo "[init_db] ORDER_DDS initialized successfully."

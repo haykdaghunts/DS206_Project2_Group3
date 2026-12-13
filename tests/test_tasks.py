@@ -127,9 +127,10 @@ def test_start_and_end_pipeline_run_commit(conn):
     assert conn.commit.call_count == 2
     sqls = [c.args[0] for c in conn.cursor.return_value.execute.call_args_list]
     assert "sp_getapplock" in sqls[0]                                   # one run at a time
-    assert "status = 'FAILED'" in sqls[1] and "WHERE status = 'RUNNING'" in sqls[1]  # stale runs
-    assert "audit.pipeline_runs" in sqls[2] and "INSERT" in sqls[2]
-    assert "UPDATE" in sqls[3]
+    assert "audit.source_rows" in sqls[1]  # schema checks run only after acquiring the lock
+    assert "status = 'FAILED'" in sqls[2] and "WHERE status = 'RUNNING'" in sqls[2]  # stale runs
+    assert "audit.pipeline_runs" in sqls[3] and "INSERT" in sqls[3]
+    assert "UPDATE" in sqls[4]
 
 
 def test_start_pipeline_run_refuses_when_another_run_holds_the_lock(conn):
@@ -188,6 +189,8 @@ def test_task_load_staging_logs_one_row_per_table(conn):
     assert result["success"] is True
     assert result["rows_inserted"] == 838
     assert log.call_count == 2
+    assert all(c.kwargs["commit"] is False for c in log.call_args_list)
+    conn.commit.assert_called_once()
     assert all(c.args[STATUS_ARG] == "SUCCESS" for c in log.call_args_list)
 
 
@@ -251,6 +254,9 @@ def test_task_validate_staging_passes_rows_quarantined_to_log_task(conn):
     assert log.call_args.kwargs["rows_read"] == 100
     # the halt threshold comes from config
     assert validate.call_args.args[3] == config.VALIDATION_HALT_THRESHOLD
+    assert validate.call_args.kwargs["commit"] is False
+    assert log.call_args.kwargs["commit"] is False
+    conn.commit.assert_called_once()
 
 
 def test_task_validate_staging_unexpected_exception_returns_failure(conn):

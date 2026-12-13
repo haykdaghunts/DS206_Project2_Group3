@@ -79,6 +79,7 @@ NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
 NonEmptyStr = Annotated[StrictStr, Field(min_length=1), AfterValidator(_not_blank)]
 FiveDigitCode = Annotated[StrictStr, Field(pattern=r"^\d{5}$")]  # TerritoryID, e.g. '01581'
 NonNegativeMoney = Annotated[Decimal, Field(ge=0)]
+PositiveMoney = Annotated[Decimal, Field(gt=0)]
 ValidDate = Annotated[dt.datetime, AfterValidator(_check_date_range)]
 RequiredByDate = Annotated[dt.datetime, AfterValidator(_check_required_date_range)]
 
@@ -142,7 +143,7 @@ class EmployeeRecord(StagingRecord):
 class OrderDetailRecord(StagingRecord):
     OrderID: PositiveKey
     ProductID: PositiveKey
-    UnitPrice: NonNegativeMoney
+    UnitPrice: PositiveMoney
     Quantity: Annotated[StrictInt, Field(gt=0)]
     Discount: Annotated[Decimal, Field(ge=0, le=1)]
 
@@ -171,7 +172,7 @@ class ProductRecord(StagingRecord):
     SupplierID: PositiveKey
     CategoryID: PositiveKey
     QuantityPerUnit: Optional[str] = None
-    UnitPrice: NonNegativeMoney
+    UnitPrice: PositiveMoney
     UnitsInStock: NonNegativeInt
     UnitsOnOrder: NonNegativeInt
     ReorderLevel: NonNegativeInt
@@ -453,14 +454,17 @@ def validate_rows(table: str, rows: List[Dict[str, Any]],
         if sid in duplicates:
             problems.append({"field": ", ".join(PRIMARY_KEYS[table]),
                              "message": duplicates[sid], "severity": CRITICAL})
-        if problems:
-            key = record_key(table, row)
-            payload = json.dumps(row, default=str)
-            for p in problems:
-                issues.append({"table": table, "staging_raw_id_sk": sid, "record_key": key,
-                               "field": p["field"], "message": p["message"],
-                               "severity": p["severity"], "payload": payload})
+        issues.extend(_row_issues(table, row, problems))
     return issues
+
+
+def _row_issues(table, row, problems):
+    """Attach the staging identity and source payload once for each problem row."""
+    if not problems:
+        return []
+    identity = {"table": table, "staging_raw_id_sk": row.get("staging_raw_id_sk"),
+                "record_key": record_key(table, row), "payload": json.dumps(row, default=str)}
+    return [{**identity, **problem} for problem in problems]
 
 
 # ---------------------------------------------------------------------------
@@ -496,7 +500,7 @@ def _delete_rows(cursor, table: str, ids: List[int]) -> None:
 
 
 def validate_staging(conn, execution_id: str, logger=None,
-                     halt_threshold: float = 0.05) -> Dict[str, Any]:
+                     halt_threshold: float = 0.05, *, commit: bool = True) -> Dict[str, Any]:
     """
     Validates all staging tables and quarantines or halts according to severity.
 
@@ -512,6 +516,7 @@ def validate_staging(conn, execution_id: str, logger=None,
 
     Args:
         conn: Open pyodbc connection to ORDER_DDS.
+        commit: False when the task controls the transaction, including audit writes.
         execution_id (str): The pipeline run's UUID.
         logger: Logger (or LoggerAdapter) for the run; module logger if None.
         halt_threshold (float): Max share of CRITICAL rows a table may have
@@ -538,17 +543,28 @@ def validate_staging(conn, execution_id: str, logger=None,
             cursor.execute(f"SELECT * FROM dbo.{table}")
             columns = [col[0] for col in cursor.description]
             rows_by_table[table] = [dict(zip(columns, values)) for values in cursor.fetchall()]
-        known_keys = collect_known_keys(rows_by_table)
+        # Check references against the rows that will survive quarantine,
+        # including self-references such as Employees.ReportsTo.
+        issues_by_table = {}
+        survivors = {}
+        for table, rows in rows_by_table.items():
+            issues = validate_rows(table, rows)
+            issues_by_table[table] = issues
+            bad = {i["staging_raw_id_sk"] for i in issues if i["severity"] == CRITICAL}
+            critical_ids[table] = sorted(bad)
+            survivors[table] = [row for row in rows if row["staging_raw_id_sk"] not in bad]
+        known_keys = collect_known_keys(survivors)
 
         for table, rows in rows_by_table.items():
-            issues = validate_rows(table, rows, known_keys)
+            issues = issues_by_table[table]
+            for row in survivors[table]:
+                issues.extend(_row_issues(table, row, reference_checks(table, row, known_keys)))
             for i in issues:
                 log.warning(f"{table} id={i['staging_raw_id_sk']} key={i['record_key']} "
                             f"field={i['field']}: {i['message']} [{i['severity']}]")
             all_issues.extend(issues)
 
-            bad = sorted({i["staging_raw_id_sk"] for i in issues if i["severity"] == CRITICAL})
-            critical_ids[table] = bad
+            bad = critical_ids[table]
             rows_read = len(rows)
             summary = {
                 "rows_read": rows_read,
@@ -568,27 +584,29 @@ def validate_staging(conn, execution_id: str, logger=None,
                     f"failed CRITICAL checks (halt threshold {halt_threshold:.0%})")
             tables[table] = summary
 
+        _write_issues(cursor, execution_id, all_issues)
         if halt_reasons:
-            _write_issues(cursor, execution_id, all_issues)
-            conn.commit()
+            if commit:
+                conn.commit()
             error_message = "Validation halted: " + "; ".join(halt_reasons)
             log.error(error_message)
             return {"success": False, "error_message": error_message, "tables": tables}
 
-        _write_issues(cursor, execution_id, all_issues)
         for table, ids in critical_ids.items():
             if ids:
                 _delete_rows(cursor, table, ids)
                 tables[table]["rows_quarantined"] = len(ids)
                 tables[table]["status"] = "QUARANTINED"
-        conn.commit()
+        if commit:
+            conn.commit()
 
         for table, s in tables.items():
             log.info(f"validate {table}: read={s['rows_read']} valid={s['rows_valid']} "
                      f"quarantined={s['rows_quarantined']} warnings={s['warnings']}")
         return {"success": True, "error_message": None, "tables": tables}
     except Exception:
-        conn.rollback()
+        if commit:
+            conn.rollback()
         raise
     finally:
         cursor.close()

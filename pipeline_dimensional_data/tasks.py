@@ -3,7 +3,7 @@
 Rules from the team plan (Section 2.4):
   * every task_* function returns {'success': True, rows_read, rows_inserted, rows_updated, rows_deleted}
     or {'success': False, 'error': '<message>'}
-  * no task_* function raises; it catches, logs, and returns success False
+  * task errors return success False; failed rollbacks propagate to stop further commits
   * log_task / start_pipeline_run / end_pipeline_run commit by themselves, so an audit row
     survives a rolled-back task
   * a SUCCESS row is written in the same transaction as the task's changes (commit=False), so a
@@ -11,8 +11,7 @@ Rules from the team plan (Section 2.4):
     back and reported as failed
   * teammates' modules are called through the module (staging_loader.x, validators.x) so tests can patch them
 """
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timezone
 
 import pyodbc
 
@@ -31,11 +30,9 @@ def _log(logger, level: str, message: str) -> None:
         pass
 
 
-def _safe_rollback(conn) -> None:
-    try:
-        conn.rollback()
-    except Exception:
-        pass
+def utc_now() -> datetime:
+    """SQL DATETIME2 has no offset. Use UTC for both Python and SQL audit timestamps."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 # --------------------------------------------------------------------------- audit tables
@@ -47,8 +44,8 @@ def start_pipeline_run(conn, execution_id, start_date, end_date) -> None:
     INSERT a RUNNING row into audit.pipeline_runs and commit.
 
     First takes an exclusive application lock owned by the connection, so two runs can never
-    load the same staging tables at the same time. SQL Server releases it when the connection
-    closes, even if the process is killed. Once the lock is held, no other run can be active,
+    load the same staging tables at the same time. The flow explicitly releases it before
+    returning the physical session to the ODBC pool. Once the lock is held, no other run is active,
     so any run still marked RUNNING was stopped before it finished, and it is marked FAILED.
 
     Raises:
@@ -62,22 +59,35 @@ def start_pipeline_run(conn, execution_id, start_date, end_date) -> None:
         RUN_LOCK,
     )
     lock = cur.fetchone()
-    if lock is not None and lock[0] < 0:
+    if lock is None or lock[0] < 0:
         conn.rollback()
         raise RuntimeError("Another pipeline run is in progress; try again when it has finished")
+    # Check/upgrade old volumes under the same exclusive session lock.
+    cur.execute(utils.load_query("ensure_schema", config.PROJECT_ROOT / "infrastructure_initiation"))
     cur.execute(
         "UPDATE audit.pipeline_runs SET status = 'FAILED', ended_at = ?, "
         "error_message = 'Run stopped before it finished (process ended)' "
         "WHERE status = 'RUNNING'",
-        datetime.now(),
+        utc_now(),
     )
     cur.execute(
         "INSERT INTO audit.pipeline_runs "
         "(execution_id, start_date_param, end_date_param, started_at, status) "
         "VALUES (?, ?, ?, ?, 'RUNNING')",
-        execution_id, start_date, end_date, datetime.now(),
+        execution_id, start_date, end_date, utc_now(),
     )
     conn.commit()
+
+
+def release_pipeline_lock(conn) -> None:
+    """Release only this session's lock, including after a failed registration."""
+    conn.cursor().execute(
+        "SET NOCOUNT ON; DECLARE @rc INT; "
+        "IF APPLOCK_MODE('public', ?, 'Session') <> 'NoLock' BEGIN "
+        "EXEC @rc = sp_releaseapplock @Resource = ?, @LockOwner = 'Session'; "
+        "IF @rc < 0 THROW 51000, 'Could not release pipeline lock', 1; END;",
+        RUN_LOCK, RUN_LOCK,
+    )
 
 
 def end_pipeline_run(conn, execution_id, status, error_message=None) -> None:
@@ -86,7 +96,7 @@ def end_pipeline_run(conn, execution_id, status, error_message=None) -> None:
     cur.execute(
         "UPDATE audit.pipeline_runs SET ended_at = ?, status = ?, error_message = ? "
         "WHERE execution_id = ?",
-        datetime.now(), status, error_message, execution_id,
+        utc_now(), status, error_message, execution_id,
     )
     conn.commit()
 
@@ -97,9 +107,8 @@ def log_task(conn, execution_id, task_name, source_table, target_table, started_
     """
     INSERT one audit.task_logs row (and commit it unless commit=False).
 
-    Never raises, so an audit failure cannot hide the real error. Returns False if the row
-    could not be written; the open transaction is then rolled back, and the caller must
-    treat the task as failed.
+    Return False on audit failure. Roll back standalone writes. Propagate rollback failures
+    to the flow so it cannot commit pending work through a later audit write.
     """
     try:
         cur = conn.cursor()
@@ -115,7 +124,9 @@ def log_task(conn, execution_id, task_name, source_table, target_table, started_
             conn.commit()
         return True
     except pyodbc.Error:
-        _safe_rollback(conn)
+        # The owning task rolls back a failed batched write.
+        if commit:
+            conn.rollback()
         return False
 
 
@@ -123,9 +134,13 @@ def log_task(conn, execution_id, task_name, source_table, target_table, started_
 def run_sql_task(conn, execution_id, task_name, query_name, source_table, target_table,
                  fmt_params: dict, sql_params: tuple = (), logger=None) -> dict:
     """Render and run one query file in a single transaction; log the outcome in audit.task_logs."""
-    started = datetime.now()
+    started = utc_now()
     try:
-        sql = utils.render_query(utils.load_query(query_name, str(config.QUERIES_DIR)), **fmt_params)
+        template = utils.load_query(query_name, str(config.QUERIES_DIR))
+        if "{fact_source}" in template:
+            # Both fact tasks must evaluate exactly the same attempted order lines.
+            template = template.replace("{fact_source}", utils.load_query("fact_source", config.QUERIES_DIR))
+        sql = utils.render_query(template, **fmt_params)
         conn.autocommit = False
         cur = conn.cursor()
         cur.execute(sql, *sql_params)
@@ -134,15 +149,15 @@ def run_sql_task(conn, execution_id, task_name, query_name, source_table, target
                       rows_updated=row[2] or 0, rows_deleted=row[3] or 0)
         # the SUCCESS audit row is part of the task's transaction: both are committed or neither
         if not log_task(conn, execution_id, task_name, source_table, target_table,
-                        started, datetime.now(), 'SUCCESS', commit=False, **counts):
+                        started, utc_now(), 'SUCCESS', commit=False, **counts):
             raise RuntimeError("could not write audit.task_logs; the task's changes were rolled back")
         conn.commit()
         _log(logger, 'info', f"{task_name} OK {counts}")
         return {'success': True, **counts}
-    except Exception as e:  # tasks never raise
-        _safe_rollback(conn)  # atomicity: nothing half-applied
+    except Exception as e:
+        conn.rollback()  # atomicity: nothing half-applied
         log_task(conn, execution_id, task_name, source_table, target_table,
-                 started, datetime.now(), 'FAILED', error_message=str(e))
+                 started, utc_now(), 'FAILED', error_message=str(e))
         _log(logger, 'error', f"{task_name} FAILED: {e}")
         return {'success': False, 'error': str(e)}
 
@@ -156,39 +171,58 @@ def _base_params() -> dict:
 
 
 # --------------------------------------------------------------------------- staging
+def _map_source_rows(conn, execution_id, table) -> None:
+    """Preserve row number -> business key before TRUNCATE can reuse the identity."""
+    # Only fixed identifiers from the staging model are interpolated.
+    fields = validators.PRIMARY_KEYS[table]
+    key = ", '|', ".join(f"CONCAT('{field}=', [{field}])" for field in fields)
+    if len(fields) > 1:
+        key = f"CONCAT({key})"
+    conn.cursor().execute(
+        "INSERT INTO audit.source_rows (execution_id, SOR_SK, staging_raw_id_sk, record_key) "
+        "SELECT ?, (SELECT SOR_SK FROM dbo.Dim_SOR WHERE staging_raw_table_name = ?), "
+        f"staging_raw_id_sk, {key} FROM dbo.[{table}]",
+        execution_id, table,
+    )
+
+
 def task_load_staging(conn, execution_id, logger) -> dict:
-    started = datetime.now()
+    started = utc_now()
     try:
+        conn.autocommit = False
         counts = staging_loader.load_excel_to_staging(
-            conn, str(config.RAW_DATA_FILE), config.STAGING_TABLES)
+            conn, str(config.RAW_DATA_FILE), config.STAGING_TABLES, commit=False)
+        for table in counts:
+            _map_source_rows(conn, execution_id, table)
         sheet_by_table = {table: sheet for sheet, table in config.STAGING_TABLES.items()}
-        ended = datetime.now()
-        logged = [log_task(conn, execution_id, 'load_staging', sheet_by_table.get(table, table), table,
-                           started, ended, 'SUCCESS', rows_read=n, rows_inserted=n)
-                  for table, n in counts.items()]
-        if not all(logged):
-            raise RuntimeError("could not write audit.task_logs for load_staging")
+        ended = utc_now()
+        for table, n in counts.items():
+            if not log_task(conn, execution_id, 'load_staging', sheet_by_table.get(table, table), table,
+                            started, ended, 'SUCCESS', rows_read=n, rows_inserted=n, commit=False):
+                raise RuntimeError("could not write audit.task_logs for load_staging")
+        conn.commit()
         total = sum(counts.values())
         _log(logger, 'info', f"load_staging OK tables={len(counts)} rows={total}")
         return {'success': True, 'rows_read': total, 'rows_inserted': total,
                 'rows_updated': 0, 'rows_deleted': 0}
     except Exception as e:
-        _safe_rollback(conn)
+        conn.rollback()
         log_task(conn, execution_id, 'load_staging', getattr(config.RAW_DATA_FILE, 'name', None), None,
-                 started, datetime.now(), 'FAILED', error_message=str(e))
+                 started, utc_now(), 'FAILED', error_message=str(e))
         _log(logger, 'error', f"load_staging FAILED: {e}")
         return {'success': False, 'error': str(e)}
 
 
 def task_validate_staging(conn, execution_id, logger) -> dict:
-    started = datetime.now()
+    started = utc_now()
     try:
+        conn.autocommit = False
         result = validators.validate_staging(
-            conn, execution_id, logger, config.VALIDATION_HALT_THRESHOLD)
+            conn, execution_id, logger, config.VALIDATION_HALT_THRESHOLD, commit=False)
         tables = result.get('tables', {})
         ok = bool(result.get('success'))
         error_message = result.get('error_message')
-        ended = datetime.now()
+        ended = utc_now()
         threshold = config.VALIDATION_HALT_THRESHOLD
 
         for table, info in tables.items():
@@ -200,9 +234,11 @@ def task_validate_staging(conn, execution_id, logger) -> dict:
                             'FAILED' if halted else 'SUCCESS',
                             rows_read=rows_read,
                             rows_quarantined=info.get('rows_quarantined', 0),
-                            error_message=error_message if halted else None) and ok:
+                            error_message=error_message if halted else None, commit=False):
                 raise RuntimeError("could not write audit.task_logs for validate_staging")
 
+        # A deliberate validation halt keeps the diagnostics and leaves staging intact.
+        conn.commit()
         if not ok:
             _log(logger, 'error', f"validate_staging FAILED: {error_message}")
             return {'success': False, 'error': error_message or 'validation halted'}
@@ -213,8 +249,8 @@ def task_validate_staging(conn, execution_id, logger) -> dict:
                 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0,
                 'rows_quarantined': sum(t.get('rows_quarantined', 0) for t in tables.values())}
     except Exception as e:
-        _safe_rollback(conn)
-        log_task(conn, execution_id, 'validate_staging', None, None, started, datetime.now(),
+        conn.rollback()
+        log_task(conn, execution_id, 'validate_staging', None, None, started, utc_now(),
                  'FAILED', error_message=str(e))
         _log(logger, 'error', f"validate_staging FAILED: {e}")
         return {'success': False, 'error': str(e)}
@@ -233,7 +269,7 @@ def task_update_dim(conn, execution_id, dim: dict, logger) -> dict:
 
 # --------------------------------------------------------------------------- fact
 def task_update_fact(conn, execution_id, start_date, end_date, logger) -> dict:
-    fmt_params = dict(_base_params(), table_name=config.FACT_TABLE)
+    fmt_params = dict(_base_params(), table_name=config.FACT_TABLE, fact_table=config.FACT_TABLE)
     return run_sql_task(conn, execution_id, 'update_fact', 'update_fact',
                         'staging_raw_OrderDetails', config.FACT_TABLE,
                         fmt_params, (start_date, end_date, execution_id), logger)

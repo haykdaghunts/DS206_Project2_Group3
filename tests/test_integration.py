@@ -16,6 +16,7 @@ database is unreachable, so `pytest` stays green on machines without Docker.
 """
 import logging
 import os
+from decimal import Decimal
 
 import pytest
 
@@ -26,6 +27,9 @@ LOGGER = logging.getLogger("integration_tests")
 
 # Tables wiped before each test, in FK-safe order.
 TABLES_TO_CLEAN = [
+    "audit.source_rows",
+    "dbo.DimEmployees_Archive",
+    "dbo.DimTerritories_Archive",
     "audit.validation_errors",
     "audit.task_logs",
     "audit.pipeline_runs",
@@ -74,6 +78,8 @@ def db(modules):
         conn = utils.get_connection(str(config.SQL_SERVER_CONFIG), config.DB_SECTION, autocommit=True)
     except (pyodbc.Error, ValueError) as exc:
         pytest.skip(f"ORDER_DDS not reachable: {exc}")
+    # Upgrade an existing disposable volume before the first cleanup.
+    conn.cursor().execute(utils.load_query("ensure_schema", config.PROJECT_ROOT / "infrastructure_initiation"))
     yield conn
     conn.close()
 
@@ -102,7 +108,10 @@ def execution_id(modules, task_conn):
     """Register a pipeline run so task_logs rows satisfy their FK."""
     eid = modules["utils"].generate_uuid()
     modules["tasks"].start_pipeline_run(task_conn, eid, *WINDOW_ALL)
-    return eid
+    try:
+        yield eid
+    finally:
+        modules["tasks"].release_pipeline_lock(task_conn)
 
 
 # --------------------------------------------------------------------------- #
@@ -477,11 +486,35 @@ def test_only_one_pipeline_run_at_a_time(modules, db):
         tasks.start_pipeline_run(first, utils.generate_uuid(), *WINDOW_ALL)
         with pytest.raises(RuntimeError, match="in progress"):
             tasks.start_pipeline_run(second, utils.generate_uuid(), *WINDOW_ALL)
-        first.close()                       # the lock goes away with the connection (e.g. a killed run)
+        # Leave the audit row RUNNING to simulate abandonment. The first session
+        # stays open to prove the next run does not depend on pool eviction.
+        tasks.release_pipeline_lock(first)
         tasks.start_pipeline_run(second, utils.generate_uuid(), *WINDOW_ALL)
         statuses = sorted(r.status for r in rows(db, "SELECT status FROM ORDER_DDS.audit.pipeline_runs"))
         assert statuses == ["FAILED", "RUNNING"]   # the abandoned run was closed as FAILED
     finally:
+        tasks.release_pipeline_lock(first)
+        tasks.release_pipeline_lock(second)
+        first.close()
+        second.close()
+
+
+def test_flow_releases_lock_when_registration_fails(modules, db, monkeypatch):
+    # Reserve a different physical session before the flow closes its own.
+    tasks, utils, config = modules["tasks"], modules["utils"], modules["config"]
+    first = utils.get_connection(config.SQL_SERVER_CONFIG, config.DB_SECTION)
+    second = utils.get_connection(config.SQL_SERVER_CONFIG, config.DB_SECTION)
+    try:
+        pipeline = modules["flow"].DimensionalDataFlow()
+        tasks.start_pipeline_run(first, pipeline.execution_id, *WINDOW_ALL)
+        tasks.release_pipeline_lock(first)
+        # Reuse the UUID to provoke a real registration PK violation after sp_getapplock.
+        monkeypatch.setattr(utils, "get_connection", lambda *args: first)
+        result = pipeline.exec(*WINDOW_ALL)
+        assert not result["success"] and not result["tasks"]
+        tasks.start_pipeline_run(second, utils.generate_uuid(), *WINDOW_ALL)
+    finally:
+        tasks.release_pipeline_lock(second)
         second.close()
 
 
@@ -572,8 +605,16 @@ def test_full_flow_writes_audit_entries(modules, db):
     assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.audit.task_logs WHERE execution_id = ? AND status <> 'SUCCESS'",
                   flow.execution_id) == 0
 
-    # the real source data is clean: every order line lands in the fact table
-    assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.dbo.FactOrders") == 2155
+    # Reconcile the workbook totals and the order-level dashboard measures.
+    assert scalar(db, "SELECT COUNT(*) FROM audit.task_logs WHERE execution_id=?", flow.execution_id) == 30
+    assert scalar(db, "SELECT COUNT(*) FROM audit.validation_errors") == 0
+    totals = rows(db, """
+        SELECT COUNT(*), COUNT(DISTINCT OrderID_NK), SUM(Quantity), SUM(SalesAmount),
+               COUNT(DISTINCT CASE WHEN ShippedDate <= RequiredDate THEN OrderID_NK END),
+               COUNT(DISTINCT CASE WHEN ShippedDate > RequiredDate THEN OrderID_NK END),
+               COUNT(DISTINCT CASE WHEN ShippedDate IS NULL THEN OrderID_NK END)
+        FROM dbo.FactOrders""")
+    assert tuple(totals[0]) == (2155, 830, 51317, Decimal("1265793.0395"), 772, 37, 21)
     assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.dbo.fact_error") == 0
     assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.dbo.DimTerritories WHERE TerritoryID_NK = '01581'") == 1
 
@@ -595,3 +636,188 @@ def test_full_flow_rerun_is_idempotent(modules, db):
         SELECT SUM(rows_inserted + rows_updated + rows_deleted) FROM ORDER_DDS.audit.task_logs
         WHERE execution_id = ? AND task_name LIKE 'update_%'""", second.execution_id)
     assert changes == 0
+
+# --------------------------------------------------------------------------- #
+# Corrections, quarantine, history and transaction boundaries
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("stage", ["load_staging", "validate_staging"])
+def test_staging_and_all_audit_rows_are_atomic(modules, db, task_conn, execution_id, stage, monkeypatch):
+    seed_base(db)
+    cur = db.cursor()
+    cur.execute("UPDATE dbo.staging_raw_OrderDetails SET Quantity = -1 WHERE staging_raw_id_sk = 1")
+    monkeypatch.setattr(modules["config"], "VALIDATION_HALT_THRESHOLD", 0.3)
+    # Fail a real SQL insert after several successful per-table audit inserts.
+    cur.execute(f"""ALTER TABLE audit.task_logs ADD CONSTRAINT reject_one_audit_row
+                    CHECK (task_name <> '{stage}' OR target_table <> 'staging_raw_Products'
+                           OR status <> 'SUCCESS')""")
+    try:
+        result = getattr(modules["tasks"], "task_" + stage)(task_conn, execution_id, LOGGER)
+        assert not result["success"] and "audit.task_logs" in result["error"]
+        assert scalar(db, "SELECT COUNT(*) FROM dbo.staging_raw_OrderDetails") == 4
+        assert scalar(db, "SELECT Quantity FROM dbo.staging_raw_OrderDetails WHERE staging_raw_id_sk = 1") == -1
+        assert scalar(db, "SELECT COUNT(*) FROM audit.validation_errors") == 0
+        assert scalar(db, "SELECT COUNT(*) FROM audit.source_rows") == 0
+        assert [r.status for r in rows(db, "SELECT status FROM audit.task_logs")] == ["FAILED"]
+    finally:
+        cur.execute("ALTER TABLE audit.task_logs DROP CONSTRAINT reject_one_audit_row")
+
+
+def test_threshold_halt_commits_diagnostics_without_removing_rows(modules, db, task_conn, execution_id):
+    seed_base(db)
+    db.cursor().execute("UPDATE dbo.staging_raw_OrderDetails SET Quantity=0 WHERE staging_raw_id_sk=1")
+    result = modules["tasks"].task_validate_staging(task_conn, execution_id, LOGGER)
+    assert not result["success"] and "halted" in result["error"]
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.staging_raw_OrderDetails") == 4
+    assert scalar(db, "SELECT COUNT(*) FROM audit.validation_errors WHERE severity='CRITICAL'") == 1
+    assert scalar(db, "SELECT COUNT(*) FROM audit.task_logs") == 10
+    assert scalar(db, "SELECT COUNT(*) FROM audit.task_logs WHERE status='FAILED'") == 1
+
+
+def test_corrected_product_replaces_only_the_superseded_line(modules, db, task_conn, execution_id):
+    seed_base(db)
+    cur = db.cursor()
+    cur.execute("""INSERT INTO dbo.staging_raw_Products (ProductID,ProductName,SupplierID,CategoryID,
+                   QuantityPerUnit,UnitPrice,UnitsInStock,UnitsOnOrder,ReorderLevel,Discontinued)
+                   VALUES (3,'Replacement',1,1,'Box',18,1,0,0,0)""")
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+    total = scalar(db, "SELECT SUM(SalesAmount) FROM dbo.FactOrders")
+    # A dimension change must not split the replacement across two customer versions.
+    old_customer = scalar(db, "SELECT TOP 1 CustomerID_SK FROM dbo.FactOrders WHERE OrderID_NK=10248")
+    cur.execute("UPDATE dbo.staging_raw_Customers SET City='Hamburg' WHERE CustomerID='ALFKI'")
+    run_dim(modules, task_conn, execution_id, "update_dim_customers")
+    cur.execute("UPDATE dbo.staging_raw_OrderDetails SET ProductID=3 WHERE ProductID=1")
+    fact, _ = run_facts(modules, task_conn, execution_id, "1997-01-10", "1997-01-10")
+    assert (fact["rows_inserted"], fact["rows_deleted"]) == (1, 1)
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.FactOrders WHERE OrderID_NK=10248 AND CustomerID_SK=?",
+                  old_customer) == 2
+    assert scalar(db, "SELECT SUM(SalesAmount) FROM dbo.FactOrders") == total
+    assert [tuple(r) for r in rows(db, """SELECT OrderID_NK, ProductID_NK FROM dbo.FactOrders
+                       ORDER BY OrderID_NK, ProductID_NK""")] == [(10248, 2), (10248, 3), (10249, 1), (10249, 2)]
+    fact, _ = run_facts(modules, task_conn, execution_id, "1997-01-10", "1997-01-10")
+    assert fact["rows_inserted"] == fact["rows_updated"] == fact["rows_deleted"] == 0
+    cur.execute("DELETE FROM dbo.staging_raw_OrderDetails WHERE OrderID=10248")
+    cur.execute("DELETE FROM dbo.staging_raw_Orders WHERE OrderID=10249")
+    run_facts(modules, task_conn, execution_id)
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.FactOrders") == 4
+
+
+def test_rejected_correction_keeps_good_facts_until_fixed(modules, db, task_conn, execution_id):
+    seed_base(db)
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+    cur = db.cursor()
+    cur.execute("UPDATE dbo.staging_raw_Orders SET CustomerID='ZZZZZ', Freight=99 WHERE OrderID=10248")
+    for _ in range(2):
+        run_facts(modules, task_conn, execution_id)
+        assert scalar(db, "SELECT COUNT(*) FROM dbo.FactOrders WHERE OrderID_NK=10248 AND Freight=32.38") == 2
+        assert scalar(db, """SELECT COUNT(*) FROM dbo.fact_error WHERE OrderID_NK=10248 AND Freight=99
+                             AND CustomerID_NK='ZZZZZ' AND error_reason LIKE '%CustomerID%'""") == 2
+    cur.execute("UPDATE dbo.staging_raw_Orders SET CustomerID='ALFKI' WHERE OrderID=10248")
+    run_facts(modules, task_conn, execution_id, "1997-03-01", "1997-03-31")
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.fact_error") == 2
+    run_facts(modules, task_conn, execution_id)
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.fact_error") == 0
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.FactOrders WHERE Freight=99") == 2
+
+
+def test_quarantined_detail_defers_changes_to_the_whole_order(modules, db, task_conn, execution_id):
+    seed_base(db)
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+    cur = db.cursor()
+    cur.execute("UPDATE dbo.staging_raw_Orders SET CustomerID='ANATR', ShippedDate=NULL WHERE OrderID=10248")
+    cur.execute("UPDATE dbo.staging_raw_OrderDetails SET Quantity=-1 WHERE staging_raw_id_sk=1")
+    checked = modules["tasks"].validators.validate_staging(task_conn, execution_id, halt_threshold=0.3)
+    assert checked["success"]
+    run_facts(modules, task_conn, execution_id)
+    assert scalar(db, """SELECT COUNT(*) FROM dbo.FactOrders F JOIN dbo.DimCustomers C
+                         ON C.CustomerID_SK=F.CustomerID_SK WHERE F.OrderID_NK=10248
+                         AND F.ShippedDate IS NOT NULL AND C.CustomerID_NK='ALFKI'""") == 2
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.fact_error WHERE error_reason LIKE '%deferred%'") == 1
+    cur.execute("""INSERT INTO dbo.staging_raw_OrderDetails (OrderID,ProductID,UnitPrice,Quantity,Discount)
+                   VALUES (10248,1,18,12,0)""")
+    run_facts(modules, task_conn, execution_id)
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.FactOrders WHERE OrderID_NK=10248 AND ShippedDate IS NULL") == 2
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.fact_error") == 0
+
+
+def test_quarantined_header_respects_its_original_date(modules, db, task_conn, execution_id):
+    seed_base(db)
+    db.cursor().execute("UPDATE dbo.staging_raw_Orders SET CustomerID=NULL WHERE OrderID=10248")
+    checked = modules["tasks"].validators.validate_staging(task_conn, execution_id, halt_threshold=0.5)
+    assert checked["success"]
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id, "2025-01-01", "2025-01-31")
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.fact_error") == 0
+    run_facts(modules, task_conn, execution_id, "1997-01-10", "1997-01-10")
+    assert scalar(db, """SELECT COUNT(*) FROM dbo.fact_error WHERE OrderDate='1997-01-10'
+                          AND error_reason LIKE '%Quarantined%CustomerID%'""") == 2
+
+
+def test_deleted_members_resolve_historical_sales_only(modules, db, task_conn, execution_id):
+    seed_base(db)
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+    cur = db.cursor()
+    cur.execute("DELETE FROM dbo.staging_raw_Employees WHERE EmployeeID=1")
+    cur.execute("DELETE FROM dbo.staging_raw_Territories WHERE TerritoryID='01581'")
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id, "1997-03-05", "1997-03-05")
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.DimEmployees WHERE EmployeeID_NK=1") == 0
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.DimTerritories WHERE TerritoryID_NK='01581'") == 0
+    assert scalar(db, """SELECT COUNT(*) FROM dbo.FactOrders F
+                         JOIN dbo.DimEmployees_All E ON F.EmployeeID_SK=E.EmployeeID_SK
+                         JOIN dbo.DimTerritories_All T ON F.TerritoryID_SK=T.TerritoryID_SK
+                         WHERE E.is_deleted=1 AND T.is_deleted=1 AND E.LastName='Davolio'
+                           AND T.TerritoryID_NK='01581'""") == 2
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.fact_error") == 0
+    run_facts(modules, task_conn, execution_id)
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.fact_error WHERE error_reason LIKE '%EmployeeID%TerritoryID%'") == 2
+
+
+def test_unknown_quarantined_key_protects_existing_territory(modules, db, task_conn, execution_id):
+    seed_base(db)
+    run_all_dims(modules, task_conn, execution_id)
+    db.cursor().execute("UPDATE dbo.staging_raw_Territories SET TerritoryID=NULL WHERE TerritoryID='01581'")
+    result = modules["tasks"].validators.validate_staging(task_conn, execution_id, halt_threshold=0.5)
+    assert result["success"]
+    assert run_dim(modules, task_conn, execution_id, "update_dim_territories")["rows_deleted"] == 0
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.DimTerritories WHERE TerritoryID_NK='01581'") == 1
+
+def test_reordered_workbook_preserves_lineage_without_false_versions(modules, db, monkeypatch):
+    config = modules["config"]
+    loader = modules["tasks"].staging_loader
+    pipeline = modules["flow"].DimensionalDataFlow
+    first = pipeline()
+    assert first.exec(*WINDOW_ALL)["success"]
+    original = scalar(db, "SELECT staging_raw_id_sk FROM dbo.FactOrders WHERE OrderID_NK=10248 AND ProductID_NK=11")
+    sheets = loader.pd.read_excel(config.RAW_DATA_FILE, sheet_name=None, dtype=loader._TEXT_COLUMNS)
+    details = sheets["OrderDetails"]
+    details.loc[(details.OrderID == 10248) & (details.ProductID == 11), "Quantity"] = 13
+    reversed_sheets = {k: df.iloc[::-1].reset_index(drop=True) for k, df in sheets.items()}
+    monkeypatch.setattr(loader.pd, "read_excel", lambda *args, **kwargs: reversed_sheets)
+    second = pipeline()
+    assert second.exec(*WINDOW_ALL)["success"]
+    assert scalar(db, "SELECT COUNT(*) FROM audit.source_rows WHERE execution_id=?", second.execution_id) == 3259
+    assert scalar(db, """SELECT COUNT(*) FROM audit.source_rows R JOIN dbo.Dim_SOR S ON S.SOR_SK=R.SOR_SK
+                         WHERE S.staging_raw_table_name='staging_raw_OrderDetails' AND R.execution_id=?
+                         AND R.staging_raw_id_sk=? AND R.record_key='OrderID=10248|ProductID=11'""",
+                  first.execution_id, original) == 1
+    assert scalar(db, """SELECT COUNT(*) FROM dbo.FactOrders F JOIN dbo.staging_raw_OrderDetails D
+                         ON F.staging_raw_id_sk=D.staging_raw_id_sk AND F.OrderID_NK=D.OrderID
+                         AND F.ProductID_NK=D.ProductID AND F.Quantity=D.Quantity""") == 2155
+    assert scalar(db, """SELECT Quantity FROM dbo.FactOrders WHERE OrderID_NK=10248 AND ProductID_NK=11
+                         AND execution_id=?""", second.execution_id) == 13
+    for dim in config.DIMENSIONS:
+        table, stage = dim["table"], dim["staging_table"]
+        key, = modules["tasks"].validators.PRIMARY_KEYS[stage]
+        assert scalar(db, f"""SELECT COUNT(*) FROM dbo.{table} D JOIN dbo.{stage} S
+                             ON D.{key}_NK=S.{key} AND D.staging_raw_id_nk=S.staging_raw_id_sk
+                             JOIN audit.source_rows R ON R.execution_id=D.source_execution_id
+                             AND R.SOR_SK=D.SOR_SK AND R.staging_raw_id_sk=D.staging_raw_id_nk
+                             AND R.record_key=CONCAT('{key}=', S.{key})""") == len(sheets[stage.removeprefix("staging_raw_")])
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.DimCustomers WHERE IsCurrent=0") == 0
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.DimProducts WHERE IsCurrent=0") == 0
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.DimSuppliers_History") == 0
+    assert scalar(db, "SELECT COUNT(*) FROM dbo.DimTerritories WHERE TerritoryDescription_Prior IS NOT NULL") == 0
