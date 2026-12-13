@@ -320,6 +320,24 @@ def test_two_valid_rows_with_same_key_still_flag_the_second():
     issues = validators.validate_rows("staging_raw_OrderDetails", [bad, good1, good2])
     assert {i["staging_raw_id_sk"] for i in critical(issues)} == {1, 3}
 
+
+@pytest.mark.parametrize("changes, field", [
+    ({"ShippedDate": dt.datetime(1800, 1, 1)}, "ShippedDate"),
+    ({"ShippedDate": dt.datetime.now() + dt.timedelta(days=30)}, "ShippedDate"),
+    ({"RequiredDate": dt.datetime(2199, 1, 1)}, "RequiredDate"),
+    ({"RequiredDate": dt.datetime(1850, 1, 1)}, "RequiredDate"),
+])
+def test_optional_order_dates_out_of_range_are_critical(changes, field):
+    issues = validators.validate_record("staging_raw_Orders", make_row("staging_raw_Orders", **changes))
+    assert field in {i["field"] for i in critical(issues)}
+
+
+def test_open_order_may_have_future_required_date_and_no_shipped_date():
+    row = make_row("staging_raw_Orders", ShippedDate=None,
+                   RequiredDate=dt.datetime.now() + dt.timedelta(days=30))
+    assert critical(validators.validate_record("staging_raw_Orders", row)) == []
+
+
 def test_record_key_format():
     row = make_row("staging_raw_OrderDetails", OrderID=10248, ProductID=11)
     assert validators.record_key("staging_raw_OrderDetails", row) == "OrderID=10248|ProductID=11"
@@ -588,6 +606,28 @@ def test_loader_reads_numpy_date_serial_and_keeps_real_dates():
     assert staging_loader._to_datetime(np.int64(35250)) == dt.datetime(1996, 7, 4)
     assert staging_loader._to_datetime(pd.Timestamp("1996-07-04")) == dt.datetime(1996, 7, 4)
     assert staging_loader._to_datetime("1996-07-04") == dt.datetime(1996, 7, 4)
+
+
+def test_loader_reports_overlong_text_with_its_location():
+    rows = [("ALFKI",), ("TOOLONGCUSTID",)]
+    with pytest.raises(ValueError, match=r"Sheet 'Customers', Excel row 3, column 'CustomerID': value has 13 characters, the staging column allows 10"):
+        staging_loader.check_lengths(rows, [("CustomerID", "str")], {"CustomerID": 10}, "Customers")
+
+
+def test_loader_length_check_ignores_unlimited_and_non_text_columns():
+    rows = [("x" * 5000, 123456789)]
+    staging_loader.check_lengths(rows, [("Notes", "str"), ("OrderID", "int")], {}, "Employees")
+
+
+def test_loader_rolls_back_when_a_value_is_too_long():
+    conn = MagicMock()
+    conn.cursor.return_value.fetchall.return_value = [("TerritoryDescription", 3)]
+    with patch.object(staging_loader.pd, "read_excel", return_value=excel_sheets()):
+        with pytest.raises(ValueError, match="staging column allows 3"):
+            staging_loader.load_excel_to_staging(conn, "raw_data_source.xlsx", TABLES)
+    conn.rollback.assert_called_once()
+    conn.commit.assert_not_called()
+
 
 def test_loader_truncates_before_insert():
     _, cursor, _, _ = run_loader()

@@ -442,6 +442,49 @@ def test_fact_customer_key_follows_a_corrected_order(modules, db, task_conn, exe
     anatr = scalar(db, "SELECT CustomerID_SK FROM ORDER_DDS.dbo.DimCustomers WHERE CustomerID_NK = 'ANATR' AND IsCurrent = 1")
     assert [tuple(r) for r in rows(db, "SELECT DISTINCT CustomerID_SK FROM ORDER_DDS.dbo.FactOrders WHERE OrderID_NK = 10248")] == [(anatr,)]
 
+
+def test_fact_error_removed_when_line_leaves_the_source(modules, db, task_conn, execution_id):
+    seed_base(db)
+    db.cursor().execute("""
+        INSERT INTO ORDER_DDS.dbo.staging_raw_OrderDetails (OrderID, ProductID, UnitPrice, Quantity, Discount)
+        VALUES (10248, 99, 5.00, 1, 0)""")
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+    assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.dbo.fact_error") == 1
+
+    db.cursor().execute("DELETE FROM ORDER_DDS.dbo.staging_raw_OrderDetails WHERE ProductID = 99")
+    _, err = run_facts(modules, task_conn, execution_id, "1997-02-01", "1997-12-31")   # window excludes it
+    assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.dbo.fact_error") == 1             # out of window: kept
+    _, err = run_facts(modules, task_conn, execution_id)
+    assert err["rows_deleted"] == 1
+    assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.dbo.fact_error") == 0
+
+
+def test_lines_of_a_missing_order_name_the_reason(modules, db, task_conn, execution_id):
+    seed_base(db)
+    db.cursor().execute("DELETE FROM ORDER_DDS.dbo.staging_raw_Orders WHERE OrderID = 10249")
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+    reasons = {r.error_reason for r in rows(db, "SELECT error_reason FROM ORDER_DDS.dbo.fact_error")}
+    assert reasons == {"OrderID 10249 not in staging_raw_Orders (missing or quarantined); "}
+
+
+def test_only_one_pipeline_run_at_a_time(modules, db):
+    utils, config, tasks = modules["utils"], modules["config"], modules["tasks"]
+    first = utils.get_connection(str(config.SQL_SERVER_CONFIG), config.DB_SECTION)
+    second = utils.get_connection(str(config.SQL_SERVER_CONFIG), config.DB_SECTION)
+    try:
+        tasks.start_pipeline_run(first, utils.generate_uuid(), *WINDOW_ALL)
+        with pytest.raises(RuntimeError, match="in progress"):
+            tasks.start_pipeline_run(second, utils.generate_uuid(), *WINDOW_ALL)
+        first.close()                       # the lock goes away with the connection (e.g. a killed run)
+        tasks.start_pipeline_run(second, utils.generate_uuid(), *WINDOW_ALL)
+        statuses = sorted(r.status for r in rows(db, "SELECT status FROM ORDER_DDS.audit.pipeline_runs"))
+        assert statuses == ["FAILED", "RUNNING"]   # the abandoned run was closed as FAILED
+    finally:
+        second.close()
+
+
 def test_fact_rerun_is_idempotent(modules, db, task_conn, execution_id):
     seed_base(db)
     run_all_dims(modules, task_conn, execution_id)

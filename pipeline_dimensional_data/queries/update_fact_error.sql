@@ -19,7 +19,8 @@ SELECT OD.OrderID, OD.ProductID, O.CustomerID, O.EmployeeID, O.ShipVia, O.Territ
        OD.UnitPrice, OD.Quantity, OD.Discount, O.Freight,
        CONCAT(
          CASE WHEN O.OrderID IS NULL
-              THEN 'Missing OrderID ' + CAST(OD.OrderID AS NVARCHAR(20)) + '; ' ELSE '' END,
+              THEN 'OrderID ' + CAST(OD.OrderID AS NVARCHAR(20))
+                   + ' not in staging_raw_Orders (missing or quarantined); ' ELSE '' END,
          CASE WHEN O.OrderID IS NOT NULL AND C.CustomerID_SK IS NULL
               THEN 'Invalid CustomerID ''' + ISNULL(O.CustomerID, 'NULL') + '''; ' ELSE '' END,
          CASE WHEN P.ProductID_SK IS NULL
@@ -87,6 +88,16 @@ FROM {database_name}.{schema_name}.{table_name} ER
 WHERE EXISTS (SELECT 1 FROM {database_name}.{schema_name}.{fact_table} F
               WHERE F.OrderID_NK = ER.OrderID_NK AND F.ProductID_NK = ER.ProductID_NK);
 SET @rows_deleted = @@ROWCOUNT;
+
+-- Clean-up: errors whose order line is no longer in the source (removed from the workbook, or
+-- quarantined by validation, which keeps its own record in audit.validation_errors).
+-- Only rows this run is responsible for: inside the window, or orphan lines without an order date.
+DELETE ER
+FROM {database_name}.{schema_name}.{table_name} ER
+WHERE (ER.OrderDate BETWEEN @start_date AND @end_date OR ER.OrderDate IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM {database_name}.{schema_name}.staging_raw_OrderDetails OD
+                  WHERE OD.OrderID = ER.OrderID_NK AND OD.ProductID = ER.ProductID_NK);
+SET @rows_deleted = @rows_deleted + @@ROWCOUNT;
 
 SELECT @rows_read AS rows_read,
        ISNULL(SUM(CASE WHEN action = 'INSERT' THEN 1 ELSE 0 END), 0) AS rows_inserted,
