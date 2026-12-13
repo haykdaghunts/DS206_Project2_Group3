@@ -304,6 +304,22 @@ def test_collect_known_keys_normalizes_text_keys():
     assert known["staging_raw_Region"] == {3}
     assert "staging_raw_Categories" not in known
 
+
+def test_invalid_first_row_does_not_turn_later_valid_row_into_duplicate():
+    # the invalid row is quarantined on its own; the valid row with the same key must survive
+    bad = make_row("staging_raw_OrderDetails", staging_raw_id_sk=1, Discount=Decimal("1.5"))
+    good = make_row("staging_raw_OrderDetails", staging_raw_id_sk=2)
+    issues = validators.validate_rows("staging_raw_OrderDetails", [bad, good])
+    assert {i["staging_raw_id_sk"] for i in critical(issues)} == {1}
+
+
+def test_two_valid_rows_with_same_key_still_flag_the_second():
+    bad = make_row("staging_raw_OrderDetails", staging_raw_id_sk=1, Discount=Decimal("1.5"))
+    good1 = make_row("staging_raw_OrderDetails", staging_raw_id_sk=2)
+    good2 = make_row("staging_raw_OrderDetails", staging_raw_id_sk=3)
+    issues = validators.validate_rows("staging_raw_OrderDetails", [bad, good1, good2])
+    assert {i["staging_raw_id_sk"] for i in critical(issues)} == {1, 3}
+
 def test_record_key_format():
     row = make_row("staging_raw_OrderDetails", OrderID=10248, ProductID=11)
     assert validators.record_key("staging_raw_OrderDetails", row) == "OrderID=10248|ProductID=11"
@@ -558,6 +574,20 @@ def test_loader_converts_nan_and_types():
     assert product["Discontinued"] is False
     assert product["UnitPrice"] == Decimal("18.0")
 
+
+
+@pytest.mark.parametrize("serial", [45000, 45000.0, "45000"])
+def test_loader_reads_unformatted_excel_date_serial(serial):
+    # an Excel date cell without date formatting arrives as its serial number;
+    # it must not become 1970-01-01 (45000 nanoseconds after the Unix epoch)
+    assert staging_loader._to_datetime(serial) == dt.datetime(2023, 3, 15)
+
+
+def test_loader_reads_numpy_date_serial_and_keeps_real_dates():
+    import numpy as np
+    assert staging_loader._to_datetime(np.int64(35250)) == dt.datetime(1996, 7, 4)
+    assert staging_loader._to_datetime(pd.Timestamp("1996-07-04")) == dt.datetime(1996, 7, 4)
+    assert staging_loader._to_datetime("1996-07-04") == dt.datetime(1996, 7, 4)
 
 def test_loader_truncates_before_insert():
     _, cursor, _, _ = run_loader()

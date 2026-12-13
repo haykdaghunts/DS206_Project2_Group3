@@ -4,15 +4,18 @@ End-to-end integration tests against the Dockerized SQL Server (ORDER_DDS).
 Run with the container up:
     cd docker && docker compose up -d && cd ..
     export MSSQL_SA_PASSWORD='Group3_Strong!Pass'
-    pytest -m integration -v
+    ALLOW_DB_WIPE=1 pytest -m integration -v
 
 WARNING: these tests wipe ORDER_DDS (staging, dimensions, facts and audit tables)
-before every test. Never point them at a database whose contents you need.
+before every test. They only run when ALLOW_DB_WIPE=1 is set, so a plain `pytest`
+never empties a database that a dashboard or a teammate is using. Afterwards,
+run `python main.py ...` again to reload the data.
 
-The tests are skipped automatically when the pipeline modules are missing or the
+The tests are also skipped when the pipeline modules are missing or the
 database is unreachable, so `pytest` stays green on machines without Docker.
 """
 import logging
+import os
 
 import pytest
 
@@ -64,6 +67,8 @@ def modules():
 @pytest.fixture(scope="module")
 def db(modules):
     """Autocommit connection used by the tests to seed and inspect data."""
+    if os.environ.get("ALLOW_DB_WIPE") != "1":
+        pytest.skip("integration tests wipe ORDER_DDS; set ALLOW_DB_WIPE=1 to run them")
     utils, config, pyodbc = modules["utils"], modules["config"], modules["pyodbc"]
     try:
         conn = utils.get_connection(str(config.SQL_SERVER_CONFIG), config.DB_SECTION, autocommit=True)

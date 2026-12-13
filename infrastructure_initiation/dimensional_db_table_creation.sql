@@ -66,6 +66,8 @@ DROP SEQUENCE IF EXISTS dbo.seq_DimRegion_SK;
 DROP SEQUENCE IF EXISTS dbo.seq_DimShippers_SK;
 DROP SEQUENCE IF EXISTS dbo.seq_DimSuppliers_SK;
 DROP SEQUENCE IF EXISTS dbo.seq_DimTerritories_SK;
+DROP SEQUENCE IF EXISTS dbo.seq_FactOrders_SK;
+DROP SEQUENCE IF EXISTS dbo.seq_fact_error_SK;
 GO
 
 /* =========================================================================
@@ -81,6 +83,8 @@ CREATE SEQUENCE dbo.seq_DimRegion_SK         AS INT START WITH 1 INCREMENT BY 1;
 CREATE SEQUENCE dbo.seq_DimShippers_SK       AS INT START WITH 1 INCREMENT BY 1;
 CREATE SEQUENCE dbo.seq_DimSuppliers_SK      AS INT START WITH 1 INCREMENT BY 1;
 CREATE SEQUENCE dbo.seq_DimTerritories_SK    AS INT START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE dbo.seq_FactOrders_SK        AS BIGINT START WITH 1 INCREMENT BY 1;
+CREATE SEQUENCE dbo.seq_fact_error_SK        AS BIGINT START WITH 1 INCREMENT BY 1;
 GO
 
 /* =========================================================================
@@ -273,7 +277,7 @@ GO
    5. Fact table (snapshot, grain = one order line) and fact_error
    ========================================================================= */
 CREATE TABLE dbo.FactOrders (
-    FactOrders_SK       BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    FactOrders_SK       BIGINT NOT NULL DEFAULT NEXT VALUE FOR dbo.seq_FactOrders_SK PRIMARY KEY,
     OrderID_NK          INT NOT NULL,
     ProductID_NK        INT NOT NULL,
     CustomerID_SK       INT NOT NULL,
@@ -300,7 +304,7 @@ CREATE TABLE dbo.FactOrders (
 CREATE INDEX IX_FactOrders_OrderDate ON dbo.FactOrders (OrderDate);
 
 CREATE TABLE dbo.fact_error (
-    FactError_SK        BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    FactError_SK        BIGINT NOT NULL DEFAULT NEXT VALUE FOR dbo.seq_fact_error_SK PRIMARY KEY,
     OrderID_NK          INT NULL,
     ProductID_NK        INT NULL,
     CustomerID_NK       NVARCHAR(10) NULL,

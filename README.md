@@ -91,7 +91,7 @@ Common columns:
 The DDL lives in `infrastructure_initiation/`:
 - `dimensional_db_creation.sql`: the ORDER_DDS database
 - `staging_raw_table_creation.sql`: the 10 staging tables
-- `dimensional_db_table_creation.sql`: sequences, Dim_SOR, dimensions, fact, fact_error and the audit schema
+- `dimensional_db_table_creation.sql`: sequences, Dim_SOR, dimensions, fact, fact_error and the audit schema (every dimension, `FactOrders` and `fact_error` take their surrogate key from a `SEQUENCE`)
 
 ---
 
@@ -199,12 +199,13 @@ python main.py --start_date=1997-01-01 --end_date=1997-12-31
 
 | Entity | Rules |
 |---|---|
-| All | Primary key not null and correctly typed; no duplicate primary keys (first occurrence kept). Text keys are compared like SQL Server does, case-insensitive and ignoring trailing spaces, so `ALFKI` and `alfki` are duplicates |
+| All | Primary key not null and correctly typed; no duplicate primary keys. The first *valid* occurrence is kept: an invalid row is quarantined for its own error and does not make a later valid row a duplicate. Text keys are compared like SQL Server does, case-insensitive and ignoring trailing spaces, so `ALFKI` and `alfki` are duplicates |
 | References | *(W)* `Products.SupplierID`, `Products.CategoryID`, `Territories.RegionID` and `Employees.ReportsTo` must exist in their staging table. These relationships from Table 2 are not checked by `fact_error`, because no fact row goes through them. Unresolved order keys are routed to `fact_error` instead |
 | OrderDetails | `UnitPrice ≥ 0`, `Quantity > 0`, `0 ≤ Discount ≤ 1` |
 | Orders | Dates between 1900-01-01 and today; `Freight ≥ 0`; `TerritoryID` is 5 digits; *(W)* `RequiredDate ≥ OrderDate`; *(W)* `ShippedDate ≥ OrderDate` |
 | Products | `UnitPrice ≥ 0`; stock/order/reorder levels ≥ 0 |
 | Employees | Birth/hire dates in range; *(W)* `BirthDate < HireDate` |
+| Dates (loader) | A date cell without date formatting arrives as an Excel serial number (e.g. `45000`). The loader converts it to the real date (2023-03-15) instead of reading it as 1970-01-01, and the 1900–today range check then applies |
 | Territories | `TerritoryID` is 5 digits; `RegionID > 0` |
 | Names | Category, company, product, region and territory names are non-empty |
 
@@ -240,7 +241,17 @@ FROM ORDER_DDS.audit.validation_errors WHERE execution_id = '<execution_id>';
 
 -- rows that could not enter the fact table
 SELECT OrderID_NK, ProductID_NK, error_reason FROM ORDER_DDS.dbo.fact_error;
+
+-- fact rows whose employee or territory was later hard-deleted (SCD1/SCD3 "with delete")
+SELECT F.OrderID_NK, F.ProductID_NK,
+       CASE WHEN E.EmployeeID_SK IS NULL THEN 'employee deleted' ELSE 'territory deleted' END AS issue
+FROM ORDER_DDS.dbo.FactOrders F
+LEFT JOIN ORDER_DDS.dbo.DimEmployees   E ON E.EmployeeID_SK  = F.EmployeeID_SK
+LEFT JOIN ORDER_DDS.dbo.DimTerritories T ON T.TerritoryID_SK = F.TerritoryID_SK
+WHERE E.EmployeeID_SK IS NULL OR T.TerritoryID_SK IS NULL;
 ```
+
+A task writes its SUCCESS row to `audit.task_logs` in the same transaction as its data changes. If that audit row cannot be written, the task is rolled back and fails. A run can therefore never be marked SUCCESS with audit rows missing.
 
 ---
 
@@ -259,9 +270,9 @@ SELECT OrderID_NK, ProductID_NK, error_reason FROM ORDER_DDS.dbo.fact_error;
 ## 9. Testing
 
 ```bash
-pytest -m "not integration" -v     # unit tests: no database needed (pyodbc and file system are mocked)
-pytest -m integration -v           # end-to-end tests: needs `docker compose up -d` and MSSQL_SA_PASSWORD
-pytest -v                          # everything
+pytest -m "not integration" -v                  # unit tests: no database needed (pyodbc and file system are mocked)
+ALLOW_DB_WIPE=1 pytest -m integration -v        # end-to-end tests: needs `docker compose up -d` and MSSQL_SA_PASSWORD
+ALLOW_DB_WIPE=1 pytest -v                       # everything
 ```
 
 | File | Covers |
@@ -272,7 +283,7 @@ pytest -v                          # everything
 | `tests/test_flow.py` | Orchestration gating: downstream tasks are skipped when an upstream task returns `{'success': False}` |
 | `tests/test_integration.py` | Against the Docker database: SCD1 overwrite/delete, SCD2 versions, SCD3 current→prior and delete, SCD4 history, fact load and date window, fact_error routing and clean-up, validation quarantine/halt, audit entries, idempotent re-runs (dimension, fact and full flow) |
 
-> **Warning:** the integration tests wipe ORDER_DDS (staging, dimensions, facts, audit) before each test. They are skipped automatically when the database is not reachable.
+> **Warning:** the integration tests wipe ORDER_DDS (staging, dimensions, facts, audit) before each test. They only run when `ALLOW_DB_WIPE=1` is set, so a plain `pytest` never empties a database that a dashboard is reading. Run `python main.py ...` again afterwards to reload the data. They are also skipped when the database is not reachable.
 
 ---
 
@@ -282,7 +293,7 @@ pytest -v                          # everything
 - **Snowflaked references use natural keys.** `DimProducts.CategoryID_NK`/`SupplierID_NK`, `DimTerritories.RegionID_NK` and `DimEmployees.ReportsTo_NK` are stored as natural keys, because the referenced dimensions are hard-deleted (SCD1/SCD3 with delete) or versioned (SCD4).
 - **No FK constraints from FactOrders to the dimensions.** "With delete" dimensions are hard-deleted, which FK constraints would block. Referential integrity is enforced by the pipeline instead: rows whose keys don't resolve go to `fact_error`.
 - **SCD2 lookup uses the current row.** FactOrders points to the dimension row that was current when the fact was loaded (`IsCurrent = 1`). A later SCD2 change does not re-point existing fact rows, so history is preserved. The customer key changes only if the order itself is corrected in the source to name a different customer.
-- **Hard deletes and the fact.** When an employee is deleted (SCD1 with delete), fact rows already loaded keep the employee's old surrogate key. This is why there are no FK constraints. New order lines for that employee go to `fact_error`.
+- **Hard deletes and the fact.** When an employee or territory is deleted (SCD1/SCD3 with delete), fact rows already loaded keep the old surrogate key. The fact is a snapshot, so loaded rows are not removed, and this is why there are no FK constraints. New order lines for that key go to `fact_error`. The audit query in section 7 lists the affected fact rows. On the current dataset there are none.
 - **fact_error is keyed on the order line.** `staging_raw_id` is reassigned on every staging reload, so it is stored for lineage but is not the key.
 - **Freight** is an order-level amount and repeats on every order line. Aggregate it per order, not per line.
 - **`TerritoryID` is a 5-character string.** It is zero-padded on load (`1581` → `01581`) so it joins to Orders.

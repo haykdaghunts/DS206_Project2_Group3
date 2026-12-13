@@ -422,13 +422,23 @@ def validate_rows(table: str, rows: List[Dict[str, Any]],
         List[Dict[str, Any]]: One issue per problem:
         {'table', 'staging_raw_id_sk', 'record_key', 'field', 'message', 'severity', 'payload'}.
     """
-    duplicates = find_duplicates(table, rows)
-    issues: List[Dict[str, Any]] = []
+    problems_by_row = []
     for row in rows:
-        sid = row.get("staging_raw_id_sk")
         problems = validate_record(table, row)
         if known_keys:
             problems.extend(reference_checks(table, row, known_keys))
+        problems_by_row.append(problems)
+
+    # Duplicates are looked for among the rows that are otherwise valid: an invalid row
+    # is quarantined anyway, so it must not make a later valid row with the same key a
+    # "duplicate" and get both of them removed.
+    duplicates = find_duplicates(table, [
+        row for row, problems in zip(rows, problems_by_row)
+        if not any(p["severity"] == CRITICAL for p in problems)
+    ])
+    issues: List[Dict[str, Any]] = []
+    for row, problems in zip(rows, problems_by_row):
+        sid = row.get("staging_raw_id_sk")
         if sid in duplicates:
             problems.append({"field": ", ".join(PRIMARY_KEYS[table]),
                              "message": duplicates[sid], "severity": CRITICAL})

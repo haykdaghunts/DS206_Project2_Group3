@@ -15,9 +15,11 @@ instead of one execute per row.
 from __future__ import annotations
 
 import datetime as dt
+import numbers
 from decimal import Decimal
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
+import numpy as np
 import pandas as pd
 import pyodbc
 
@@ -141,10 +143,24 @@ def _to_decimal(value: Any) -> Decimal | None:
     return Decimal(str(value)).quantize(Decimal("0.0001"))
 
 
+# Day 0 of Excel's date serial numbers (Excel counts 1900 as a leap year, hence the 30th).
+_EXCEL_EPOCH = pd.Timestamp("1899-12-30")
+
+
 def _to_datetime(value: Any) -> dt.datetime | None:
-    """Convert a pandas Timestamp / date / ISO string to a plain datetime."""
+    """
+    Convert a pandas Timestamp / date / ISO string to a plain datetime.
+
+    A cell that holds a date but is not formatted as one reaches pandas as its
+    Excel serial number (45000 = 2023-03-15). pd.Timestamp(45000) would read it as
+    45000 nanoseconds after 1970-01-01, so numbers are converted as Excel serials.
+    """
     if _is_missing(value):
         return None
+    if isinstance(value, str) and value.strip().replace(".", "", 1).isdigit():
+        value = float(value)
+    if isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_)):  # numpy numbers too
+        return (_EXCEL_EPOCH + pd.to_timedelta(float(value), unit="D")).to_pydatetime()
     return pd.Timestamp(value).to_pydatetime()
 
 
