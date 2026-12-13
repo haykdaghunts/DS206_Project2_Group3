@@ -39,9 +39,38 @@ def _safe_rollback(conn) -> None:
 
 
 # --------------------------------------------------------------------------- audit tables
+RUN_LOCK = "ORDER_DDS_dimensional_pipeline"
+
+
 def start_pipeline_run(conn, execution_id, start_date, end_date) -> None:
-    """INSERT a RUNNING row into audit.pipeline_runs and commit."""
+    """
+    INSERT a RUNNING row into audit.pipeline_runs and commit.
+
+    First takes an exclusive application lock owned by the connection, so two runs can never
+    load the same staging tables at the same time. SQL Server releases it when the connection
+    closes, even if the process is killed. Once the lock is held, no other run can be active,
+    so any run still marked RUNNING was stopped before it finished, and it is marked FAILED.
+
+    Raises:
+        RuntimeError: Another pipeline run holds the lock.
+    """
     cur = conn.cursor()
+    cur.execute(
+        "SET NOCOUNT ON; DECLARE @r INT; "
+        "EXEC @r = sp_getapplock @Resource = ?, @LockMode = 'Exclusive', @LockOwner = 'Session', "
+        "@LockTimeout = 0; SELECT @r;",
+        RUN_LOCK,
+    )
+    lock = cur.fetchone()
+    if lock is not None and lock[0] < 0:
+        conn.rollback()
+        raise RuntimeError("Another pipeline run is in progress; try again when it has finished")
+    cur.execute(
+        "UPDATE audit.pipeline_runs SET status = 'FAILED', ended_at = ?, "
+        "error_message = 'Run stopped before it finished (process ended)' "
+        "WHERE status = 'RUNNING'",
+        datetime.now(),
+    )
     cur.execute(
         "INSERT INTO audit.pipeline_runs "
         "(execution_id, start_date_param, end_date_param, started_at, status) "

@@ -64,12 +64,23 @@ def _check_date_range(value: Optional[dt.datetime]) -> Optional[dt.datetime]:
     return value
 
 
+def _check_required_date_range(value: Optional[dt.datetime]) -> Optional[dt.datetime]:
+    """RequiredDate may lie in the future (open orders), but not more than a year ahead."""
+    if value is None:
+        return value
+    latest = dt.date.today() + dt.timedelta(days=365)
+    if value < MIN_DATE or value.date() > latest:
+        raise ValueError(f"must be between {MIN_DATE.date()} and {latest}")
+    return value
+
+
 PositiveKey = Annotated[StrictInt, Field(gt=0)]                 # ids: int, > 0, not null, no bool/str
 NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
 NonEmptyStr = Annotated[StrictStr, Field(min_length=1), AfterValidator(_not_blank)]
 FiveDigitCode = Annotated[StrictStr, Field(pattern=r"^\d{5}$")]  # TerritoryID, e.g. '01581'
 NonNegativeMoney = Annotated[Decimal, Field(ge=0)]
 ValidDate = Annotated[dt.datetime, AfterValidator(_check_date_range)]
+RequiredByDate = Annotated[dt.datetime, AfterValidator(_check_required_date_range)]
 
 
 class StagingRecord(BaseModel):
@@ -141,8 +152,8 @@ class OrderRecord(StagingRecord):
     CustomerID: NonEmptyStr
     EmployeeID: PositiveKey
     OrderDate: ValidDate
-    RequiredDate: Optional[dt.datetime] = None
-    ShippedDate: Optional[dt.datetime] = None
+    RequiredDate: Optional[RequiredByDate] = None   # may be in the future, at most one year
+    ShippedDate: Optional[ValidDate] = None          # NULL = not shipped yet; never in the future
     ShipVia: PositiveKey
     Freight: NonNegativeMoney
     ShipName: Optional[str] = None

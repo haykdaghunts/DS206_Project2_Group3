@@ -253,6 +253,36 @@ def dataframe_to_rows(df: pd.DataFrame, columns: Sequence[Tuple[str, str]],
     return rows
 
 
+def column_limits(cursor, table_name: str, schema: str = "dbo") -> Dict[str, int]:
+    """
+    Reads the maximum length of every text column of a staging table from the database,
+    so the limits always match staging_raw_table_creation.sql (NVARCHAR(MAX) is left out).
+    """
+    cursor.execute(
+        "SELECT COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CHARACTER_MAXIMUM_LENGTH > 0",
+        schema, table_name)
+    return {row[0]: int(row[1]) for row in (cursor.fetchall() or [])}
+
+
+def check_lengths(rows: Sequence[tuple], columns: Sequence[Tuple[str, str]],
+                  limits: Dict[str, int], sheet_name: str = "") -> None:
+    """
+    Raises a ValueError naming the sheet, Excel row and column of the first text value
+    that is longer than its staging column. Without this check SQL Server only reports
+    'String data, right truncation', without saying where.
+    """
+    checked = [(i, col, limits[col]) for i, (col, kind) in enumerate(columns)
+               if kind == "str" and col in limits]
+    for position, row in enumerate(rows):
+        for i, col, limit in checked:
+            value = row[i]
+            if value is not None and len(value) > limit:
+                raise ValueError(
+                    f"Sheet '{sheet_name}', Excel row {position + 2}, column '{col}': "
+                    f"value has {len(value)} characters, the staging column allows {limit}")
+
+
 def build_insert_query(table_name: str, columns: Sequence[Tuple[str, str]],
                        schema: str = "dbo") -> str:
     """
@@ -308,6 +338,7 @@ def load_excel_to_staging(conn: pyodbc.Connection, excel_path: str,
             columns = STAGING_COLUMNS[table_name]
             df = normalize_dataframe(sheets[sheet_name])
             rows = dataframe_to_rows(df, columns, sheet_name)
+            check_lengths(rows, columns, column_limits(cursor, table_name), sheet_name)
 
             # TRUNCATE also resets the IDENTITY, so staging_raw_id_sk starts at 1 again
             cursor.execute(f"TRUNCATE TABLE dbo.{table_name}")

@@ -126,8 +126,19 @@ def test_start_and_end_pipeline_run_commit(conn):
     tasks.end_pipeline_run(conn, EID, "SUCCESS")
     assert conn.commit.call_count == 2
     sqls = [c.args[0] for c in conn.cursor.return_value.execute.call_args_list]
-    assert "audit.pipeline_runs" in sqls[0] and "INSERT" in sqls[0]
-    assert "UPDATE" in sqls[1]
+    assert "sp_getapplock" in sqls[0]                                   # one run at a time
+    assert "status = 'FAILED'" in sqls[1] and "WHERE status = 'RUNNING'" in sqls[1]  # stale runs
+    assert "audit.pipeline_runs" in sqls[2] and "INSERT" in sqls[2]
+    assert "UPDATE" in sqls[3]
+
+
+def test_start_pipeline_run_refuses_when_another_run_holds_the_lock(conn):
+    conn.cursor.return_value.fetchone.return_value = (-1,)   # sp_getapplock: lock not granted
+    with pytest.raises(RuntimeError, match="Another pipeline run is in progress"):
+        tasks.start_pipeline_run(conn, EID, START, END)
+    sqls = [c.args[0] for c in conn.cursor.return_value.execute.call_args_list]
+    assert len(sqls) == 1                                    # no stale clean-up, no INSERT
+    conn.commit.assert_not_called()
 
 
 # --------------------------------------------------------------------------- dimension / fact wrappers

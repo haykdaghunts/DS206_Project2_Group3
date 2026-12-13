@@ -155,7 +155,7 @@ The password is never committed. Values can be overridden with environment varia
 | `DB_SERVER` | `Server` | `localhost,1434` |
 | `DB_USER` | `UID` | `sa` |
 
-<!-- TODO(RobertSarinyan): confirm the env-var names and precedence once utils.get_sql_config is merged. -->
+An environment variable, when set, takes precedence over the value in the file. A missing file, a missing `[ORDER_DDS]` section, or an empty `Driver`/`Server`/`Database` stops the run with a clear `ValueError`.
 
 Pipeline settings live in `pipeline_dimensional_data/config.py`: paths, database/schema names, the sheet → staging table map, the dimension order and the validation halt threshold.
 
@@ -184,7 +184,27 @@ python main.py --start_date=1997-01-01 --end_date=1997-12-31
 - Staging and dimensions are always fully refreshed. The date window only limits the fact and fact_error loads.
 - Re-running with the same arguments is safe (idempotent): it changes nothing.
 
-<!-- TODO(RobertSarinyan): paste a sample console summary from main.py. -->
+Console summary of a full run (detailed lines go to the log, see section 8):
+```
+Pipeline SUCCESS | execution_id=58c6964d-4222-4262-90d0-8db4f3ebbbc3
+  load_staging | SUCCESS
+  validate_staging | SUCCESS
+  update_dim_region | SUCCESS
+  update_dim_territories | SUCCESS
+  update_dim_categories | SUCCESS
+  update_dim_suppliers | SUCCESS
+  update_dim_products | SUCCESS
+  update_dim_customers | SUCCESS
+  update_dim_employees | SUCCESS
+  update_dim_shippers | SUCCESS
+  update_fact | SUCCESS
+  update_fact_error | SUCCESS
+```
+If a task fails, the remaining tasks are listed as `SKIPPED` and the exit code is `1`. Invalid arguments are rejected before anything runs:
+```
+$ python main.py --start_date=1998-01-01 --end_date=1997-01-01
+main.py: error: --start_date must be on or before --end_date
+```
 
 ---
 
@@ -196,20 +216,20 @@ python main.py --start_date=1997-01-01 --end_date=1997-12-31
 - **CRITICAL**: the row is written to `audit.validation_errors` (with its JSON payload) and deleted from staging, i.e. quarantined.
 - **WARNING**: the issue is logged in `audit.validation_errors` and the row stays.
 - **Halt**: if a staging table is empty, or more than **5 %** of its rows are CRITICAL, the validation task fails. Nothing is deleted, and all downstream tasks are skipped.
+- **Load halt**: some values cannot be stored in the typed staging tables at all, such as text in a number column or text longer than its column. These stop `load_staging` before Pydantic runs, and staging is rolled back. The error names the sheet, Excel row and column, e.g. `Sheet 'Customers', Excel row 3, column 'CustomerID': value has 13 characters, the staging column allows 10`.
 
 | Entity | Rules |
 |---|---|
 | All | Primary key not null and correctly typed; no duplicate primary keys. The first *valid* occurrence is kept: an invalid row is quarantined for its own error and does not make a later valid row a duplicate. Text keys are compared like SQL Server does, case-insensitive and ignoring trailing spaces, so `ALFKI` and `alfki` are duplicates |
 | References | *(W)* `Products.SupplierID`, `Products.CategoryID`, `Territories.RegionID` and `Employees.ReportsTo` must exist in their staging table. These relationships from Table 2 are not checked by `fact_error`, because no fact row goes through them. Unresolved order keys are routed to `fact_error` instead |
 | OrderDetails | `UnitPrice ≥ 0`, `Quantity > 0`, `0 ≤ Discount ≤ 1` |
-| Orders | Dates between 1900-01-01 and today; `Freight ≥ 0`; `TerritoryID` is 5 digits; *(W)* `RequiredDate ≥ OrderDate`; *(W)* `ShippedDate ≥ OrderDate` |
+| Orders | `OrderDate` and `ShippedDate` between 1900-01-01 and today (`ShippedDate` may be NULL = not shipped); `RequiredDate` between 1900-01-01 and one year from today, so open orders are allowed; `Freight ≥ 0`; `TerritoryID` is 5 digits; *(W)* `RequiredDate ≥ OrderDate`; *(W)* `ShippedDate ≥ OrderDate` |
 | Products | `UnitPrice ≥ 0`; stock/order/reorder levels ≥ 0 |
 | Employees | Birth/hire dates in range; *(W)* `BirthDate < HireDate` |
 | Dates (loader) | A date cell without date formatting arrives as an Excel serial number (e.g. `45000`). The loader converts it to the real date (2023-03-15) instead of reading it as 1970-01-01, and the 1900–today range check then applies |
 | Territories | `TerritoryID` is 5 digits; `RegionID > 0` |
 | Names | Category, company, product, region and territory names are non-empty |
 
-<!-- TODO(narvardanyan): replace with the final rules table from validators.py. -->
 
 ---
 
@@ -253,17 +273,28 @@ WHERE E.EmployeeID_SK IS NULL OR T.TerritoryID_SK IS NULL;
 
 A task writes its SUCCESS row to `audit.task_logs` in the same transaction as its data changes. If that audit row cannot be written, the task is rolled back and fails. A run can therefore never be marked SUCCESS with audit rows missing.
 
+**One run at a time.** A run takes an exclusive SQL Server application lock (`sp_getapplock`, owned by its connection) before it registers itself. A second run started at the same time fails with "Another pipeline run is in progress" and does not touch staging. The lock disappears with the connection, even if the process is killed. The next run then marks any run left `RUNNING` as `FAILED` ("Run stopped before it finished").
+
 ---
 
 ## 8. Logging
 
 `logger.py` writes to the console and to `logs/logs_dimensional_data_pipeline.txt`. Every line carries the run's `execution_id`:
 
+Format: `timestamp | level | execution_id | module | message`. Lines from the committed log, which holds an initial load followed by a rerun with the same arguments:
+
 ```
-2026-12-13 14:02:11,512 | INFO     | 3f2a6c1e-...-c9 | tasks | update_dim_customers finished: inserted=91 updated=0 deleted=0
+2026-12-13 12:32:45,058 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | load_staging OK tables=10 rows=3259
+2026-12-13 12:32:45,094 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Customers: read=91 valid=91 quarantined=0 warnings=0
+2026-12-13 12:32:45,122 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | validate_staging OK
+2026-12-13 12:32:45,483 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_customers OK {'rows_read': 91, 'rows_inserted': 91, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-13 12:32:45,780 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 2155, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-13 12:32:45,844 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_fact_error OK {'rows_read': 0, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+...
+2026-12-13 12:32:46,880 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
 ```
 
-<!-- TODO(RobertSarinyan): replace with real lines from a run. -->
+The second run (different `execution_id`) reloads staging but changes nothing in the dimensions or the fact table, which shows that reruns are idempotent.
 
 ---
 
@@ -294,14 +325,18 @@ ALLOW_DB_WIPE=1 pytest -v                       # everything
 - **No FK constraints from FactOrders to the dimensions.** "With delete" dimensions are hard-deleted, which FK constraints would block. Referential integrity is enforced by the pipeline instead: rows whose keys don't resolve go to `fact_error`.
 - **SCD2 lookup uses the current row.** FactOrders points to the dimension row that was current when the fact was loaded (`IsCurrent = 1`). A later SCD2 change does not re-point existing fact rows, so history is preserved. The customer key changes only if the order itself is corrected in the source to name a different customer.
 - **Hard deletes and the fact.** When an employee or territory is deleted (SCD1/SCD3 with delete), fact rows already loaded keep the old surrogate key. The fact is a snapshot, so loaded rows are not removed, and this is why there are no FK constraints. New order lines for that key go to `fact_error`. The audit query in section 7 lists the affected fact rows. On the current dataset there are none.
-- **fact_error is keyed on the order line.** `staging_raw_id` is reassigned on every staging reload, so it is stored for lineage but is not the key.
+- **fact_error is keyed on the order line.** `staging_raw_id` is reassigned on every staging reload, so it is stored for lineage but is not the key. An error row is removed once its line loads into the fact. It is also removed when the line leaves the source: deleted from the workbook, or quarantined, in which case `audit.validation_errors` keeps the record. Only rows inside the run's date window, or orphan lines, are cleaned.
 - **Freight** is an order-level amount and repeats on every order line. Aggregate it per order, not per line.
 - **`TerritoryID` is a 5-character string.** It is zero-padded on load (`1581` → `01581`) so it joins to Orders.
-- **Transactions are owned by Python.** Each task runs in one transaction and rolls back on error. Audit rows are committed separately, so failures are still recorded.
+- **Transactions are owned by Python.** Each task runs in one transaction and rolls back on error. A SUCCESS audit row is committed together with the task's changes. A FAILED row is committed separately after the rollback, so failures are still recorded.
 - **`QUOTED_IDENTIFIER ON`** is required by the filtered SCD2 indexes and the computed `SalesAmount` column. The DDL sets it, and `init_db.sh` runs `sqlcmd -I`.
 
-<!-- TODO(StepanTitanyan): add 2–3 lines on how each SCD script detects changes (EXCEPT pattern, durable keys). -->
-<!-- TODO(HakobyanShushanna): add notes on the fact MERGE, the date window and fact_error clean-up. -->
+- **Change detection in the SCD scripts.** Each script compares the staging row with the dimension row using `EXISTS (SELECT src... EXCEPT SELECT dst...)`. This treats NULLs as equal and needs no column-by-column `OR` chain. Text columns are compared with `COLLATE Latin1_General_100_BIN2`, so a case-only correction counts as a change. A rerun with unchanged data therefore updates nothing.
+- **Durable keys.** SCD2 dimensions get a new `{X}ID_SK` for each version, while `{X}ID_Durable_SK` stays the same across versions of one entity. SCD4 keeps one current row in `DimSuppliers`; the old values go to `DimSuppliers_History` under the same `SupplierID_SK`.
+- **Quarantined rows are not deletions.** The "with delete" scripts skip rows that validation quarantined in the same run (looked up in `audit.validation_errors`), so a bad source row never deletes a good dimension row.
+- **Fact MERGE and date window.** `update_fact.sql` merges order lines whose `OrderDate` falls between `start_date` and `end_date` (inclusive) and whose keys all resolve. It inserts new lines and updates changed measures, but never deletes (snapshot). Lines outside the window are left untouched.
+- **fact_error clean-up.** `update_fact_error.sql` records the unresolved lines of the window with a readable `error_reason` (e.g. `Invalid CustomerID 'ZZZZZ'; `). It removes an error once the line loads into the fact or leaves the source.
+- **One run at a time.** See section 7: an application lock prevents two runs from loading staging at once, and runs left `RUNNING` by a killed process are closed as `FAILED`.
 
 ---
 
