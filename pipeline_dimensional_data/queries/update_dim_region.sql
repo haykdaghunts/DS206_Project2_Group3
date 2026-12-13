@@ -11,21 +11,23 @@ DECLARE @changes TABLE (action NVARCHAR(10));
 MERGE {database_name}.{schema_name}.{table_name} AS DST
 USING {database_name}.{schema_name}.{staging_table} AS SRC
     ON DST.RegionID_NK = SRC.RegionID
-WHEN MATCHED AND EXISTS (
+WHEN MATCHED AND (DST.staging_raw_id_nk <> SRC.staging_raw_id_sk
+                  OR DST.source_execution_id IS NULL OR EXISTS (
         SELECT SRC.RegionDescription COLLATE Latin1_General_100_BIN2,
                SRC.RegionCategory COLLATE Latin1_General_100_BIN2,
                SRC.RegionImportance COLLATE Latin1_General_100_BIN2
         EXCEPT
         SELECT DST.RegionDescription, DST.RegionCategory, DST.RegionImportance
-    ) THEN
+    )) THEN
     UPDATE SET DST.RegionDescription = SRC.RegionDescription,
                DST.RegionCategory = SRC.RegionCategory,
                DST.RegionImportance = SRC.RegionImportance,
-               DST.staging_raw_id_nk = SRC.staging_raw_id_sk
+               DST.staging_raw_id_nk = SRC.staging_raw_id_sk,
+               DST.source_execution_id = @execution_id
 WHEN NOT MATCHED BY TARGET THEN
-    INSERT (RegionID_NK, RegionDescription, RegionCategory, RegionImportance, SOR_SK, staging_raw_id_nk)
+    INSERT (RegionID_NK, RegionDescription, RegionCategory, RegionImportance, SOR_SK, staging_raw_id_nk, source_execution_id)
     VALUES (SRC.RegionID, SRC.RegionDescription, SRC.RegionCategory, SRC.RegionImportance,
-            @sor_sk, SRC.staging_raw_id_sk)
+            @sor_sk, SRC.staging_raw_id_sk, @execution_id)
 OUTPUT $action INTO @changes (action);
 
 SELECT @rows_read AS rows_read,

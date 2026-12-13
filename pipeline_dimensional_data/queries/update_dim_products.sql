@@ -7,7 +7,7 @@ DECLARE @sor_sk INT = (SELECT SOR_SK FROM {database_name}.{schema_name}.{sor_tab
                        WHERE staging_raw_table_name = '{staging_table}');
 DECLARE @rows_read INT = (SELECT COUNT(*) FROM {database_name}.{schema_name}.{staging_table});
 DECLARE @rows_inserted INT = 0, @rows_updated INT = 0;
-DECLARE @now DATETIME2 = SYSDATETIME();
+DECLARE @now DATETIME2 = SYSUTCDATETIME();
 DECLARE @expired TABLE (ProductID_NK INT NOT NULL, ProductID_Durable_SK INT NOT NULL);
 
 -- 1) close the current version of every product whose attributes changed
@@ -39,10 +39,10 @@ SET @rows_updated = @@ROWCOUNT;
 INSERT INTO {database_name}.{schema_name}.{table_name}
        (ProductID_Durable_SK, ProductID_NK, ProductName, SupplierID_NK, CategoryID_NK, QuantityPerUnit,
         UnitPrice, UnitsInStock, UnitsOnOrder, ReorderLevel, Discontinued,
-        ValidFrom, ValidTo, IsCurrent, SOR_SK, staging_raw_id_nk)
+        ValidFrom, ValidTo, IsCurrent, SOR_SK, staging_raw_id_nk, source_execution_id)
 SELECT E.ProductID_Durable_SK, SRC.ProductID, SRC.ProductName, SRC.SupplierID, SRC.CategoryID,
        SRC.QuantityPerUnit, SRC.UnitPrice, SRC.UnitsInStock, SRC.UnitsOnOrder, SRC.ReorderLevel,
-       SRC.Discontinued, @now, NULL, 1, @sor_sk, SRC.staging_raw_id_sk
+       SRC.Discontinued, @now, NULL, 1, @sor_sk, SRC.staging_raw_id_sk, @execution_id
 FROM @expired AS E
 JOIN {database_name}.{schema_name}.{staging_table} AS SRC
     ON SRC.ProductID = E.ProductID_NK;
@@ -52,15 +52,25 @@ SET @rows_inserted = @@ROWCOUNT;
 INSERT INTO {database_name}.{schema_name}.{table_name}
        (ProductID_Durable_SK, ProductID_NK, ProductName, SupplierID_NK, CategoryID_NK, QuantityPerUnit,
         UnitPrice, UnitsInStock, UnitsOnOrder, ReorderLevel, Discontinued,
-        ValidFrom, ValidTo, IsCurrent, SOR_SK, staging_raw_id_nk)
+        ValidFrom, ValidTo, IsCurrent, SOR_SK, staging_raw_id_nk, source_execution_id)
 SELECT NEXT VALUE FOR {database_name}.{schema_name}.seq_DimProducts_Durable,
        SRC.ProductID, SRC.ProductName, SRC.SupplierID, SRC.CategoryID,
        SRC.QuantityPerUnit, SRC.UnitPrice, SRC.UnitsInStock, SRC.UnitsOnOrder, SRC.ReorderLevel,
-       SRC.Discontinued, @now, NULL, 1, @sor_sk, SRC.staging_raw_id_sk
+       SRC.Discontinued, @now, NULL, 1, @sor_sk, SRC.staging_raw_id_sk, @execution_id
 FROM {database_name}.{schema_name}.{staging_table} AS SRC
 WHERE NOT EXISTS (SELECT 1 FROM {database_name}.{schema_name}.{table_name} AS DST
                   WHERE DST.ProductID_NK = SRC.ProductID);
 SET @rows_inserted = @rows_inserted + @@ROWCOUNT;
+
+-- A workbook reorder changes lineage without creating a business version.
+UPDATE DST
+   SET DST.staging_raw_id_nk = SRC.staging_raw_id_sk,
+       DST.source_execution_id = @execution_id
+FROM {database_name}.{schema_name}.{table_name} DST
+JOIN {database_name}.{schema_name}.{staging_table} SRC ON SRC.ProductID = DST.ProductID_NK
+WHERE DST.IsCurrent = 1
+  AND (DST.staging_raw_id_nk <> SRC.staging_raw_id_sk OR DST.source_execution_id IS NULL);
+SET @rows_updated = @rows_updated + @@ROWCOUNT;
 
 SELECT @rows_read AS rows_read,
        @rows_inserted AS rows_inserted,

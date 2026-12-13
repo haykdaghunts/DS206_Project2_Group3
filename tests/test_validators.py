@@ -156,6 +156,8 @@ REJECTIONS = [
     ("pk_zero", "staging_raw_Shippers", {"ShipperID": 0}, "ShipperID"),
     ("pk_negative", "staging_raw_Region", {"RegionID": -3}, "RegionID"),
     ("customer_id_too_long", "staging_raw_Customers", {"CustomerID": "ABCDEFGHIJK"}, "CustomerID"),
+    ("unit_price_zero", "staging_raw_OrderDetails", {"UnitPrice": Decimal("0")}, "UnitPrice"),
+    ("product_price_zero", "staging_raw_Products", {"UnitPrice": Decimal("0")}, "UnitPrice"),
     ("unit_price_negative", "staging_raw_OrderDetails", {"UnitPrice": Decimal("-1")}, "UnitPrice"),
     ("product_price_negative", "staging_raw_Products", {"UnitPrice": Decimal("-1")}, "UnitPrice"),
     ("quantity_zero", "staging_raw_OrderDetails", {"Quantity": 0}, "Quantity"),
@@ -494,6 +496,21 @@ def test_validate_staging_orphan_product_is_warning_and_stays():
     [audit_row] = cursor.executemany_calls[0][1]
     assert audit_row[4] == "SupplierID" and audit_row[6] == "WARNING"
 
+
+def test_quarantined_supplier_cannot_satisfy_product_references():
+    suppliers = make_rows("staging_raw_Suppliers", 20)
+    suppliers[0]["CompanyName"] = " "
+    products = make_rows("staging_raw_Products", 3)
+    for product in products:
+        product["SupplierID"] = 1
+    conn, cursor = make_conn({"staging_raw_Suppliers": suppliers, "staging_raw_Products": products})
+    result = validators.validate_staging(conn, "exec-1", MagicMock())
+    assert result["success"]
+    assert result["tables"]["staging_raw_Suppliers"]["rows_quarantined"] == 1
+    warnings = [r for r in cursor.executemany_calls[0][1] if r[4] == "SupplierID" and r[6] == "WARNING"]
+    assert len(warnings) == 3
+
+
 def test_validate_staging_halt_threshold_is_configurable():
     bad = rows_with_bad("staging_raw_OrderDetails", 100, 10)
     conn, cursor = make_conn({"staging_raw_OrderDetails": bad})
@@ -675,6 +692,29 @@ def test_loader_rejects_bad_value_with_location():
         with pytest.raises(ValueError, match="Products.*row 2.*UnitsInStock"):
             staging_loader.load_excel_to_staging(conn, "x.xlsx", TABLES)
     conn.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize("column,value", [
+    ("UnitPrice", "typo"), ("UnitPrice", "Infinity"), ("UnitPrice", "0.00001"),
+    ("Discount", "1.00001"), ("Discount", "-0.00001"), ("Freight", "-0.00001"),
+])
+def test_decimal_conversion_does_not_hide_bad_cells(column, value):
+    sheet = "Orders" if column == "Freight" else "OrderDetails"
+    df = pd.DataFrame({column: [1, value]})
+    with pytest.raises(ValueError, match=f"{sheet}.*row 3.*{column}") as exc:
+        staging_loader.dataframe_to_rows(df, [(column, "decimal")], sheet)
+    assert value in str(exc.value)
+
+
+def test_loader_preserves_valid_discount_boundaries_and_excel_roundoff():
+    df = pd.DataFrame({"Discount": [0, 0.05000000074505806, 1]})
+    rows = staging_loader.dataframe_to_rows(df, [("Discount", "decimal")])
+    assert rows == [(Decimal("0"),), (Decimal("0.05"),), (Decimal("1"),)]
+
+
+def test_territory_padding_preserves_missing_values():
+    df = pd.DataFrame({"TerritoryID": ["   ", " 1581 ", None]})
+    assert staging_loader.normalize_dataframe(df)["TerritoryID"].tolist() == [None, "01581", None]
 
 
 def test_loader_on_real_excel_file():

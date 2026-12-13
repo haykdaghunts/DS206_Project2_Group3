@@ -25,7 +25,7 @@ GO
 
 CREATE TABLE dbo.staging_raw_Categories (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     CategoryID          INT NULL,
     CategoryName        NVARCHAR(50) NULL,
     Description         NVARCHAR(MAX) NULL
@@ -33,7 +33,7 @@ CREATE TABLE dbo.staging_raw_Categories (
 
 CREATE TABLE dbo.staging_raw_Customers (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     CustomerID          NVARCHAR(10) NULL,
     CompanyName         NVARCHAR(100) NULL,
     ContactName         NVARCHAR(100) NULL,
@@ -49,7 +49,7 @@ CREATE TABLE dbo.staging_raw_Customers (
 
 CREATE TABLE dbo.staging_raw_Employees (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     EmployeeID          INT NULL,
     LastName            NVARCHAR(50) NULL,
     FirstName           NVARCHAR(50) NULL,
@@ -71,7 +71,7 @@ CREATE TABLE dbo.staging_raw_Employees (
 
 CREATE TABLE dbo.staging_raw_OrderDetails (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     OrderID             INT NULL,
     ProductID           INT NULL,
     UnitPrice           DECIMAL(19,4) NULL,
@@ -81,7 +81,7 @@ CREATE TABLE dbo.staging_raw_OrderDetails (
 
 CREATE TABLE dbo.staging_raw_Orders (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     OrderID             INT NULL,
     CustomerID          NVARCHAR(10) NULL,
     EmployeeID          INT NULL,
@@ -101,7 +101,7 @@ CREATE TABLE dbo.staging_raw_Orders (
 
 CREATE TABLE dbo.staging_raw_Products (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     ProductID           INT NULL,
     ProductName         NVARCHAR(100) NULL,
     SupplierID          INT NULL,
@@ -116,7 +116,7 @@ CREATE TABLE dbo.staging_raw_Products (
 
 CREATE TABLE dbo.staging_raw_Region (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     RegionID            INT NULL,
     RegionDescription   NVARCHAR(50) NULL,
     RegionCategory      NVARCHAR(50) NULL,
@@ -125,7 +125,7 @@ CREATE TABLE dbo.staging_raw_Region (
 
 CREATE TABLE dbo.staging_raw_Shippers (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     ShipperID           INT NULL,
     CompanyName         NVARCHAR(100) NULL,
     Phone               NVARCHAR(30) NULL
@@ -133,7 +133,7 @@ CREATE TABLE dbo.staging_raw_Shippers (
 
 CREATE TABLE dbo.staging_raw_Suppliers (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     SupplierID          INT NULL,
     CompanyName         NVARCHAR(100) NULL,
     ContactName         NVARCHAR(100) NULL,
@@ -150,7 +150,7 @@ CREATE TABLE dbo.staging_raw_Suppliers (
 
 CREATE TABLE dbo.staging_raw_Territories (
     staging_raw_id_sk   INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
-    loaded_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    loaded_at           DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
     TerritoryID         NVARCHAR(20) NULL,
     TerritoryDescription NVARCHAR(100) NULL,
     TerritoryCode       NVARCHAR(10) NULL,

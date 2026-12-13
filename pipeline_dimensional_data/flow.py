@@ -1,6 +1,5 @@
 """Run the dimensional ETL tasks and record the lifecycle of each run."""
 
-from datetime import datetime
 from functools import partial
 from types import ModuleType
 
@@ -37,22 +36,30 @@ class DimensionalDataFlow:
         except (Exception, KeyboardInterrupt) as error:
             error_message = str(error) or type(error).__name__
             self.logger.exception("Pipeline execution failed")
-            if audit_writable:
-                audit_writable = self._rollback_for_audit(conn)
+            if conn is not None:
+                # Registration may have failed after acquiring a session lock.
+                audit_writable = self._rollback_for_audit(conn) and audit_writable
         finally:
             try:
                 if audit_writable:
                     status = "SUCCESS" if error_message is None else "FAILED"
                     tasks.end_pipeline_run(conn, self.execution_id, status, error_message)
-            except Exception as error:
+            except (Exception, KeyboardInterrupt) as error:
                 self.logger.exception("Could not finalize the pipeline audit record")
+                self._rollback_for_audit(conn)
                 error_message = error_message or str(error) or type(error).__name__
             finally:
                 if conn is not None:
                     try:
-                        conn.close()
-                    except Exception:
-                        self.logger.exception("Could not close the pipeline connection")
+                        tasks.release_pipeline_lock(conn)
+                    except (Exception, KeyboardInterrupt) as error:
+                        self.logger.exception("Could not release the pipeline lock")
+                        error_message = error_message or str(error) or type(error).__name__
+                    finally:
+                        try:
+                            conn.close()
+                        except Exception:
+                            self.logger.exception("Could not close the pipeline connection")
 
         return {
             "success": error_message is None,
@@ -111,12 +118,14 @@ class DimensionalDataFlow:
             task_results[skipped_name] = {"success": False, "status": "SKIPPED", "error": reason}
             logger.warning("%s: %s", skipped_name, reason)
             if audit_writable:
-                now = datetime.now()
+                now = tasks.utc_now()
                 try:
-                    tasks.log_task(
+                    written = tasks.log_task(
                         conn, execution_id, skipped_name, None, None, now, now,
                         status="SKIPPED", error_message=reason,
                     )
+                    if written is False:
+                        logger.error("Could not audit skipped task %s", skipped_name)
                 except Exception:
                     logger.exception("Could not audit skipped task %s", skipped_name)
                     audit_writable = self._rollback_for_audit(conn)
