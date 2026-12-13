@@ -12,8 +12,8 @@ Severity:
                audit.validation_errors and deleted from staging), or the whole
                batch is halted if there are too many of them.
     WARNING  - the row is suspicious but usable (e.g. ShippedDate before
-               OrderDate). Only logged to audit.validation_errors; the row
-               stays in staging.
+               OrderDate, or a Products.SupplierID that is not in Suppliers).
+               Only logged to audit.validation_errors; the row stays in staging.
 
 Halt vs. quarantine (per table, decided in validate_staging):
     - table empty, or CRITICAL rows / rows read > halt_threshold  -> HALT
@@ -319,13 +319,23 @@ def validate_record(table: str, row: Dict[str, Any]) -> List[Dict[str, str]]:
     return issues
 
 
+def _key_part(value: Any) -> Any:
+    """
+    Normalizes one key value the way SQL Server compares it: text keys are
+    case-insensitive and ignore trailing spaces ('ALFKI' = 'alfki ').
+    """
+    return value.rstrip().casefold() if isinstance(value, str) else value
+
+
 def find_duplicates(table: str, rows: List[Dict[str, Any]]) -> Dict[int, str]:
     """
     Finds rows that repeat the primary key of an earlier row.
 
     The row with the lowest staging_raw_id_sk is kept; every later row with
-    the same key is flagged. Rows with a null key part are skipped (they are
-    already CRITICAL because of the null key).
+    the same key is flagged. Text keys are compared like SQL Server does
+    (case-insensitive, trailing spaces ignored), otherwise 'ALFKI' and 'alfki'
+    would both pass and break the unique index of the dimension. Rows with a
+    null key part are skipped (they are already CRITICAL because of the null key).
 
     Args:
         table (str): Staging table name.
@@ -338,7 +348,7 @@ def find_duplicates(table: str, rows: List[Dict[str, Any]]) -> Dict[int, str]:
     first_seen: Dict[tuple, int] = {}
     duplicates: Dict[int, str] = {}
     for row in sorted(rows, key=lambda r: r.get("staging_raw_id_sk") or 0):
-        key = tuple(row.get(col) for col in key_cols)
+        key = tuple(_key_part(row.get(col)) for col in key_cols)
         if any(part is None for part in key):
             continue
         sid = row.get("staging_raw_id_sk")
@@ -350,13 +360,63 @@ def find_duplicates(table: str, rows: List[Dict[str, Any]]) -> Dict[int, str]:
     return duplicates
 
 
-def validate_rows(table: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+# Foreign keys of Table 2 that no fact row goes through, so nothing downstream
+# would notice a broken reference: (table, column) -> (referenced table, column).
+# The Orders / Order Details references are not listed: an unresolved key there
+# sends the order line to fact_error.
+REFERENCES: Dict[tuple, tuple] = {
+    ("staging_raw_Employees", "ReportsTo"): ("staging_raw_Employees", "EmployeeID"),
+    ("staging_raw_Products", "CategoryID"): ("staging_raw_Categories", "CategoryID"),
+    ("staging_raw_Products", "SupplierID"): ("staging_raw_Suppliers", "SupplierID"),
+    ("staging_raw_Territories", "RegionID"): ("staging_raw_Region", "RegionID"),
+}
+
+
+def reference_checks(table: str, row: Dict[str, Any],
+                     known_keys: Dict[str, set]) -> List[Dict[str, str]]:
+    """
+    Runs the WARNING-level foreign key checks of Table 2 for one row.
+
+    Args:
+        table (str): Staging table name.
+        row (Dict[str, Any]): The row as a dict.
+        known_keys (Dict[str, set]): Referenced table -> set of its key values
+            (normalized with _key_part). A table missing from the dict is not checked.
+
+    Returns:
+        List[Dict[str, str]]: [{'field', 'message', 'severity': 'WARNING'}, ...], or [].
+    """
+    issues: List[Dict[str, str]] = []
+    for (fk_table, fk_col), (pk_table, pk_col) in REFERENCES.items():
+        if fk_table != table or pk_table not in known_keys:
+            continue
+        value = row.get(fk_col)
+        if value is not None and _key_part(value) not in known_keys[pk_table]:
+            issues.append({"field": fk_col, "severity": WARNING,
+                           "message": f"{fk_col}={value} not found in {pk_table}.{pk_col}"})
+    return issues
+
+
+def collect_known_keys(rows_by_table: Dict[str, List[Dict[str, Any]]]) -> Dict[str, set]:
+    """Builds the referenced-key sets used by reference_checks from all staging rows."""
+    known: Dict[str, set] = {}
+    for pk_table, pk_col in set(REFERENCES.values()):
+        if pk_table in rows_by_table:
+            known[pk_table] = {_key_part(r.get(pk_col)) for r in rows_by_table[pk_table]
+                               if r.get(pk_col) is not None}
+    return known
+
+
+def validate_rows(table: str, rows: List[Dict[str, Any]],
+                  known_keys: Optional[Dict[str, set]] = None) -> List[Dict[str, Any]]:
     """
     Validates every row of one table, including the duplicate-key check.
 
     Args:
         table (str): Staging table name.
         rows (List[Dict[str, Any]]): All rows of the table.
+        known_keys (Dict[str, set] | None): Key sets of the referenced tables
+            (see collect_known_keys); None skips the foreign key checks.
 
     Returns:
         List[Dict[str, Any]]: One issue per problem:
@@ -367,6 +427,8 @@ def validate_rows(table: str, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]
     for row in rows:
         sid = row.get("staging_raw_id_sk")
         problems = validate_record(table, row)
+        if known_keys:
+            problems.extend(reference_checks(table, row, known_keys))
         if sid in duplicates:
             problems.append({"field": ", ".join(PRIMARY_KEYS[table]),
                              "message": duplicates[sid], "severity": CRITICAL})
@@ -450,12 +512,15 @@ def validate_staging(conn, execution_id: str, logger=None,
         tables: Dict[str, Dict[str, Any]] = {}
         halt_reasons: List[str] = []
 
+        rows_by_table: Dict[str, List[Dict[str, Any]]] = {}
         for table in MODELS:
             cursor.execute(f"SELECT * FROM dbo.{table}")
             columns = [col[0] for col in cursor.description]
-            rows = [dict(zip(columns, values)) for values in cursor.fetchall()]
+            rows_by_table[table] = [dict(zip(columns, values)) for values in cursor.fetchall()]
+        known_keys = collect_known_keys(rows_by_table)
 
-            issues = validate_rows(table, rows)
+        for table, rows in rows_by_table.items():
+            issues = validate_rows(table, rows, known_keys)
             for i in issues:
                 log.warning(f"{table} id={i['staging_raw_id_sk']} key={i['record_key']} "
                             f"field={i['field']}: {i['message']} [{i['severity']}]")

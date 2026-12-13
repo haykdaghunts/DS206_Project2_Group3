@@ -45,9 +45,11 @@ WHERE (O.OrderID IS NULL OR CAST(O.OrderDate AS DATE) BETWEEN @start_date AND @e
 
 DECLARE @rows_read INT = (SELECT COUNT(*) FROM @src);
 
+-- Matched on the order line (natural key), not on staging_raw_id: staging ids are re-assigned on every
+-- load (TRUNCATE + reload), so the same id can point to a different order line in the next run.
 MERGE {database_name}.{schema_name}.{table_name} AS DST
 USING (SELECT * FROM @src WHERE error_reason <> '') AS SRC
-   ON DST.staging_raw_id = SRC.staging_raw_id
+   ON DST.OrderID_NK = SRC.OrderID AND DST.ProductID_NK = SRC.ProductID
 WHEN NOT MATCHED BY TARGET THEN
     INSERT (OrderID_NK, ProductID_NK, CustomerID_NK, EmployeeID_NK, ShipVia_NK, TerritoryID_NK,
             OrderDate, RequiredDate, ShippedDate, UnitPrice, Quantity, Discount, Freight,
@@ -55,9 +57,28 @@ WHEN NOT MATCHED BY TARGET THEN
     VALUES (SRC.OrderID, SRC.ProductID, SRC.CustomerID, SRC.EmployeeID, SRC.ShipVia, SRC.TerritoryID,
             SRC.OrderDate, SRC.RequiredDate, SRC.ShippedDate, SRC.UnitPrice, SRC.Quantity, SRC.Discount,
             SRC.Freight, SRC.error_reason, @sor_sk, SRC.staging_raw_id, @execution_id)
-WHEN MATCHED AND DST.error_reason <> SRC.error_reason THEN
-    UPDATE SET DST.error_reason = SRC.error_reason,
-               DST.execution_id = @execution_id
+WHEN MATCHED AND EXISTS (
+        SELECT SRC.CustomerID, SRC.EmployeeID, SRC.ShipVia, SRC.TerritoryID, SRC.OrderDate,
+               SRC.RequiredDate, SRC.ShippedDate, SRC.UnitPrice, SRC.Quantity, SRC.Discount,
+               SRC.Freight, SRC.error_reason, SRC.staging_raw_id
+        EXCEPT
+        SELECT DST.CustomerID_NK, DST.EmployeeID_NK, DST.ShipVia_NK, DST.TerritoryID_NK, DST.OrderDate,
+               DST.RequiredDate, DST.ShippedDate, DST.UnitPrice, DST.Quantity, DST.Discount,
+               DST.Freight, DST.error_reason, DST.staging_raw_id) THEN
+    UPDATE SET DST.CustomerID_NK  = SRC.CustomerID,
+               DST.EmployeeID_NK  = SRC.EmployeeID,
+               DST.ShipVia_NK     = SRC.ShipVia,
+               DST.TerritoryID_NK = SRC.TerritoryID,
+               DST.OrderDate      = SRC.OrderDate,
+               DST.RequiredDate   = SRC.RequiredDate,
+               DST.ShippedDate    = SRC.ShippedDate,
+               DST.UnitPrice      = SRC.UnitPrice,
+               DST.Quantity       = SRC.Quantity,
+               DST.Discount       = SRC.Discount,
+               DST.Freight        = SRC.Freight,
+               DST.error_reason   = SRC.error_reason,
+               DST.staging_raw_id = SRC.staging_raw_id,
+               DST.execution_id   = @execution_id
 OUTPUT $action INTO @changes(action);
 
 -- Clean-up: errors that were fixed and are now in the fact table

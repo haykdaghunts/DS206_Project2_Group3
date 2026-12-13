@@ -254,6 +254,56 @@ def test_same_order_different_product_is_not_duplicate():
     assert validators.find_duplicates("staging_raw_OrderDetails", rows) == {}
 
 
+
+def test_duplicate_customer_id_differing_only_by_case_is_flagged():
+    # SQL Server compares 'ALFKI' and 'alfki ' as equal, so the second row would
+    # break the unique index of DimCustomers if it got through.
+    first = make_row("staging_raw_Customers", staging_raw_id_sk=1, CustomerID="ALFKI")
+    second = make_row("staging_raw_Customers", staging_raw_id_sk=2, CustomerID="alfki ")
+    dups = validators.find_duplicates("staging_raw_Customers", [first, second])
+    assert list(dups) == [2]
+    issues = validators.validate_rows("staging_raw_Customers", [first, second])
+    assert {i["staging_raw_id_sk"] for i in critical(issues)} == {2}
+
+
+# ---------------------------------------------------------------------------
+# 4b. Foreign key checks of Table 2 (WARNING)
+# ---------------------------------------------------------------------------
+def test_unknown_supplier_and_category_are_warnings():
+    product = make_row("staging_raw_Products", SupplierID=77, CategoryID=88)
+    known = {"staging_raw_Suppliers": {1, 2}, "staging_raw_Categories": {1}}
+    issues = validators.validate_rows("staging_raw_Products", [product], known)
+    assert critical(issues) == []
+    assert {i["field"] for i in warnings_(issues)} == {"SupplierID", "CategoryID"}
+    assert any("SupplierID=77 not found in staging_raw_Suppliers" in i["message"] for i in issues)
+
+
+def test_known_references_and_null_reports_to_have_no_warning():
+    known = {"staging_raw_Employees": {1, 2}, "staging_raw_Region": {1}}
+    boss = make_row("staging_raw_Employees", EmployeeID=2, ReportsTo=None)
+    employee = make_row("staging_raw_Employees", EmployeeID=1, ReportsTo=2)
+    territory = make_row("staging_raw_Territories")
+    assert validators.validate_rows("staging_raw_Employees", [boss, employee], known) == []
+    assert validators.validate_rows("staging_raw_Territories", [territory], known) == []
+
+
+def test_unknown_reports_to_and_region_are_warnings():
+    known = {"staging_raw_Employees": {1}, "staging_raw_Region": {1}}
+    employee = make_row("staging_raw_Employees", EmployeeID=1, ReportsTo=42)
+    territory = make_row("staging_raw_Territories", RegionID=9)
+    assert [i["field"] for i in validators.validate_rows("staging_raw_Employees", [employee], known)] == ["ReportsTo"]
+    assert [i["field"] for i in validators.validate_rows("staging_raw_Territories", [territory], known)] == ["RegionID"]
+
+
+def test_collect_known_keys_normalizes_text_keys():
+    known = validators.collect_known_keys({
+        "staging_raw_Suppliers": [{"SupplierID": 1}, {"SupplierID": None}],
+        "staging_raw_Region": [{"RegionID": 3}],
+    })
+    assert known["staging_raw_Suppliers"] == {1}
+    assert known["staging_raw_Region"] == {3}
+    assert "staging_raw_Categories" not in known
+
 def test_record_key_format():
     row = make_row("staging_raw_OrderDetails", OrderID=10248, ProductID=11)
     assert validators.record_key("staging_raw_OrderDetails", row) == "OrderID=10248|ProductID=11"
@@ -396,6 +446,19 @@ def test_validate_staging_warnings_stay_in_staging():
     assert cursor.deletes() == []
     assert cursor.executemany_calls[0][1][0][6] == "WARNING"
 
+
+
+def test_validate_staging_orphan_product_is_warning_and_stays():
+    products = make_rows("staging_raw_Products", 3)
+    products[0]["SupplierID"] = 99                      # suppliers in staging are 1..3
+    conn, cursor = make_conn({"staging_raw_Products": products})
+    result = validators.validate_staging(conn, "exec-1", MagicMock())
+    assert result["success"] is True
+    assert result["tables"]["staging_raw_Products"]["warnings"] == 1
+    assert result["tables"]["staging_raw_Products"]["rows_quarantined"] == 0
+    assert cursor.deletes() == []
+    [audit_row] = cursor.executemany_calls[0][1]
+    assert audit_row[4] == "SupplierID" and audit_row[6] == "WARNING"
 
 def test_validate_staging_halt_threshold_is_configurable():
     bad = rows_with_bad("staging_raw_OrderDetails", 100, 10)

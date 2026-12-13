@@ -81,7 +81,7 @@ Every task returns `{'success': True/False, ...}`. If a task fails, its transact
 | `DimSuppliers` | SCD4 | `DimSuppliers` holds only the current version; the previous version (or a deleted row) is moved to `DimSuppliers_History` with `ValidFrom`/`ValidTo`/`ChangeType` |
 | `DimTerritories` | SCD3 with delete | `TerritoryDescription` is tracked as `_Current` and `_Prior` (+ `_ChangedAt`); deleted from the source → deleted |
 | `FactOrders` | Snapshot | Grain: one order line (OrderID, ProductID). MERGE for the requested date window; never deletes |
-| `fact_error` | — | Order lines in the window whose customer, product, employee, shipper or territory key does not resolve, with an `error_reason` |
+| `fact_error` | — | Order lines in the window whose order, customer, product, employee, shipper or territory key does not resolve, with an `error_reason`. One row per order line (`OrderID_NK`, `ProductID_NK`) |
 | `Dim_SOR` | — | System of record: one row per staging raw table (`SOR_SK`, `staging_raw_table_name`) |
 
 Common columns:
@@ -199,7 +199,8 @@ python main.py --start_date=1997-01-01 --end_date=1997-12-31
 
 | Entity | Rules |
 |---|---|
-| All | Primary key not null and correctly typed; no duplicate primary keys (first occurrence kept) |
+| All | Primary key not null and correctly typed; no duplicate primary keys (first occurrence kept). Text keys are compared like SQL Server does, case-insensitive and ignoring trailing spaces, so `ALFKI` and `alfki` are duplicates |
+| References | *(W)* `Products.SupplierID`, `Products.CategoryID`, `Territories.RegionID` and `Employees.ReportsTo` must exist in their staging table. These relationships from Table 2 are not checked by `fact_error`, because no fact row goes through them. Unresolved order keys are routed to `fact_error` instead |
 | OrderDetails | `UnitPrice ≥ 0`, `Quantity > 0`, `0 ≤ Discount ≤ 1` |
 | Orders | Dates between 1900-01-01 and today; `Freight ≥ 0`; `TerritoryID` is 5 digits; *(W)* `RequiredDate ≥ OrderDate`; *(W)* `ShippedDate ≥ OrderDate` |
 | Products | `UnitPrice ≥ 0`; stock/order/reorder levels ≥ 0 |
@@ -280,7 +281,9 @@ pytest -v                          # everything
 - **Staging is TRUNCATE + INSERT.** This resets the IDENTITY, so `staging_raw_id_sk` values are reproducible and re-runs are idempotent.
 - **Snowflaked references use natural keys.** `DimProducts.CategoryID_NK`/`SupplierID_NK`, `DimTerritories.RegionID_NK` and `DimEmployees.ReportsTo_NK` are stored as natural keys, because the referenced dimensions are hard-deleted (SCD1/SCD3 with delete) or versioned (SCD4).
 - **No FK constraints from FactOrders to the dimensions.** "With delete" dimensions are hard-deleted, which FK constraints would block. Referential integrity is enforced by the pipeline instead: rows whose keys don't resolve go to `fact_error`.
-- **SCD2 lookup uses the current row.** FactOrders points to the dimension row that was current when the fact was loaded (`IsCurrent = 1`).
+- **SCD2 lookup uses the current row.** FactOrders points to the dimension row that was current when the fact was loaded (`IsCurrent = 1`). A later SCD2 change does not re-point existing fact rows, so history is preserved. The customer key changes only if the order itself is corrected in the source to name a different customer.
+- **Hard deletes and the fact.** When an employee is deleted (SCD1 with delete), fact rows already loaded keep the employee's old surrogate key. This is why there are no FK constraints. New order lines for that employee go to `fact_error`.
+- **fact_error is keyed on the order line.** `staging_raw_id` is reassigned on every staging reload, so it is stored for lineage but is not the key.
 - **Freight** is an order-level amount and repeats on every order line. Aggregate it per order, not per line.
 - **`TerritoryID` is a 5-character string.** It is zero-padded on load (`1581` → `01581`) so it joins to Orders.
 - **Transactions are owned by Python.** Each task runs in one transaction and rolls back on error. Audit rows are committed separately, so failures are still recorded.

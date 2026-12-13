@@ -316,9 +316,11 @@ CREATE TABLE dbo.fact_error (
     Freight             DECIMAL(19,4) NULL,
     error_reason        NVARCHAR(400) NOT NULL,
     SOR_SK              INT NOT NULL REFERENCES dbo.Dim_SOR (SOR_SK),
-    staging_raw_id      INT NOT NULL UNIQUE,    -- staging_raw_id_sk of the OrderDetails row
+    staging_raw_id      INT NOT NULL,           -- staging_raw_id_sk of the OrderDetails row (latest load)
     execution_id        UNIQUEIDENTIFIER NOT NULL,
-    logged_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+    logged_at           DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+    -- one error row per order line; staging ids change between loads, so they are not the key
+    CONSTRAINT UQ_fact_error_OrderLine UNIQUE (OrderID_NK, ProductID_NK)
 );
 GO
 

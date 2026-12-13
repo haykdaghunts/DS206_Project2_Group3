@@ -14,7 +14,7 @@ DECLARE @rows_read INT = (
 MERGE {database_name}.{schema_name}.{table_name} AS DST
 USING (
     SELECT OD.OrderID, OD.ProductID, OD.UnitPrice, OD.Quantity, OD.Discount,
-           OD.staging_raw_id_sk,
+           OD.staging_raw_id_sk, O.CustomerID,
            C.CustomerID_SK, E.EmployeeID_SK, P.ProductID_SK, S.ShipperID_SK, T.TerritoryID_SK,
            CAST(O.OrderDate AS DATE)    AS OrderDate,
            CAST(O.RequiredDate AS DATE) AS RequiredDate,
@@ -43,17 +43,26 @@ WHEN NOT MATCHED BY TARGET THEN
             SRC.ShipperID_SK, SRC.TerritoryID_SK, SRC.OrderDate, SRC.RequiredDate, SRC.ShippedDate,
             SRC.UnitPrice, SRC.Quantity, SRC.Discount, SRC.Freight, SRC.ShipCity, SRC.ShipCountry,
             @sor_sk, SRC.staging_raw_id_sk, @execution_id)
+-- SCD2 keys (customer, product): an existing fact row keeps the version that was current when it
+-- was loaded, so a later change of the customer or product does not rewrite history.
+-- The customer key moves only if the order itself now names another customer (a source correction);
+-- the product is part of the MERGE key, so it can never change for a matched row.
 WHEN MATCHED AND EXISTS (
-        SELECT SRC.CustomerID_SK, SRC.EmployeeID_SK, SRC.ProductID_SK, SRC.ShipperID_SK, SRC.TerritoryID_SK,
+        SELECT SRC.CustomerID, SRC.EmployeeID_SK, SRC.ShipperID_SK, SRC.TerritoryID_SK,
                SRC.OrderDate, SRC.RequiredDate, SRC.ShippedDate, SRC.UnitPrice, SRC.Quantity,
                SRC.Discount, SRC.Freight, SRC.ShipCity, SRC.ShipCountry
         EXCEPT
-        SELECT DST.CustomerID_SK, DST.EmployeeID_SK, DST.ProductID_SK, DST.ShipperID_SK, DST.TerritoryID_SK,
+        SELECT (SELECT DC.CustomerID_NK FROM {database_name}.{schema_name}.DimCustomers DC
+                WHERE DC.CustomerID_SK = DST.CustomerID_SK),
+               DST.EmployeeID_SK, DST.ShipperID_SK, DST.TerritoryID_SK,
                DST.OrderDate, DST.RequiredDate, DST.ShippedDate, DST.UnitPrice, DST.Quantity,
                DST.Discount, DST.Freight, DST.ShipCity, DST.ShipCountry) THEN
-    UPDATE SET DST.CustomerID_SK  = SRC.CustomerID_SK,
+    UPDATE SET DST.CustomerID_SK  = CASE WHEN EXISTS (
+                                        SELECT 1 FROM {database_name}.{schema_name}.DimCustomers DC
+                                        WHERE DC.CustomerID_SK = DST.CustomerID_SK
+                                          AND DC.CustomerID_NK = SRC.CustomerID)
+                                    THEN DST.CustomerID_SK ELSE SRC.CustomerID_SK END,
                DST.EmployeeID_SK  = SRC.EmployeeID_SK,
-               DST.ProductID_SK   = SRC.ProductID_SK,
                DST.ShipperID_SK   = SRC.ShipperID_SK,
                DST.TerritoryID_SK = SRC.TerritoryID_SK,
                DST.OrderDate      = SRC.OrderDate,
