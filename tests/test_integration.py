@@ -4,15 +4,18 @@ End-to-end integration tests against the Dockerized SQL Server (ORDER_DDS).
 Run with the container up:
     cd docker && docker compose up -d && cd ..
     export MSSQL_SA_PASSWORD='Group3_Strong!Pass'
-    pytest -m integration -v
+    ALLOW_DB_WIPE=1 pytest -m integration -v
 
 WARNING: these tests wipe ORDER_DDS (staging, dimensions, facts and audit tables)
-before every test. Never point them at a database whose contents you need.
+before every test. They only run when ALLOW_DB_WIPE=1 is set, so a plain `pytest`
+never empties a database that a dashboard or a teammate is using. Afterwards,
+run `python main.py ...` again to reload the data.
 
-The tests are skipped automatically when the pipeline modules are missing or the
+The tests are also skipped when the pipeline modules are missing or the
 database is unreachable, so `pytest` stays green on machines without Docker.
 """
 import logging
+import os
 
 import pytest
 
@@ -64,6 +67,8 @@ def modules():
 @pytest.fixture(scope="module")
 def db(modules):
     """Autocommit connection used by the tests to seed and inspect data."""
+    if os.environ.get("ALLOW_DB_WIPE") != "1":
+        pytest.skip("integration tests wipe ORDER_DDS; set ALLOW_DB_WIPE=1 to run them")
     utils, config, pyodbc = modules["utils"], modules["config"], modules["pyodbc"]
     try:
         conn = utils.get_connection(str(config.SQL_SERVER_CONFIG), config.DB_SECTION, autocommit=True)
@@ -376,6 +381,67 @@ def test_fact_error_cleared_once_key_becomes_valid(modules, db, task_conn, execu
     assert scalar(db, "SELECT COUNT(*) FROM ORDER_DDS.dbo.FactOrders") == 4
 
 
+
+def test_fact_error_follows_order_line_when_staging_ids_shift(modules, db, task_conn, execution_id):
+    # staging_raw_id_sk is re-assigned on every load: a new row higher up in the sheet
+    # shifts the ids, so fact_error must be keyed on the order line, not on the staging id.
+    seed_base(db)
+    db.cursor().execute("""
+        INSERT INTO ORDER_DDS.dbo.staging_raw_OrderDetails (OrderID, ProductID, UnitPrice, Quantity, Discount)
+        VALUES (10248, 99, 5.00, 1, 0)""")
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+    assert [tuple(r) for r in rows(db, "SELECT OrderID_NK, ProductID_NK, staging_raw_id FROM ORDER_DDS.dbo.fact_error")] == [(10248, 99, 5)]
+
+    cur = db.cursor()
+    cur.execute("TRUNCATE TABLE ORDER_DDS.dbo.staging_raw_OrderDetails")
+    cur.execute("""
+        INSERT INTO ORDER_DDS.dbo.staging_raw_OrderDetails (OrderID, ProductID, UnitPrice, Quantity, Discount)
+        VALUES (10248, 1, 18.00, 12, 0), (10248, 2, 10.00, 10, 0.1), (10249, 1, 18.00, 5, 0),
+               (10249, 2, 10.00, 8, 0.05), (10249, 98, 5.00, 1, 0), (10248, 99, 5.00, 1, 0)""")
+    run_facts(modules, task_conn, execution_id)
+
+    errors = [tuple(r) for r in rows(db, """
+        SELECT OrderID_NK, ProductID_NK, staging_raw_id, error_reason
+        FROM ORDER_DDS.dbo.fact_error ORDER BY staging_raw_id""")]
+    assert errors == [(10249, 98, 5, "Invalid ProductID 98; "), (10248, 99, 6, "Invalid ProductID 99; ")]
+    # a rerun on the same staging data changes nothing
+    _, err = run_facts(modules, task_conn, execution_id)
+    assert err["rows_inserted"] == err["rows_updated"] == err["rows_deleted"] == 0
+
+
+def test_fact_keeps_scd2_version_it_was_loaded_with(modules, db, task_conn, execution_id):
+    seed_base(db)
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+    old_customer = scalar(db, "SELECT DISTINCT CustomerID_SK FROM ORDER_DDS.dbo.FactOrders WHERE OrderID_NK = 10248")
+    old_product = scalar(db, "SELECT ProductID_SK FROM ORDER_DDS.dbo.FactOrders WHERE OrderID_NK = 10248 AND ProductID_NK = 1")
+
+    cur = db.cursor()
+    cur.execute("UPDATE ORDER_DDS.dbo.staging_raw_Customers SET City = 'Hamburg' WHERE CustomerID = 'ALFKI'")
+    cur.execute("UPDATE ORDER_DDS.dbo.staging_raw_Products SET UnitPrice = 20.00 WHERE ProductID = 1")
+    run_all_dims(modules, task_conn, execution_id)
+    fact, _ = run_facts(modules, task_conn, execution_id)
+
+    assert fact["rows_updated"] == 0
+    assert scalar(db, "SELECT DISTINCT CustomerID_SK FROM ORDER_DDS.dbo.FactOrders WHERE OrderID_NK = 10248") == old_customer
+    assert scalar(db, "SELECT ProductID_SK FROM ORDER_DDS.dbo.FactOrders WHERE OrderID_NK = 10248 AND ProductID_NK = 1") == old_product
+    # the dimension itself does have a new current version
+    assert scalar(db, "SELECT CustomerID_SK FROM ORDER_DDS.dbo.DimCustomers WHERE CustomerID_NK = 'ALFKI' AND IsCurrent = 1") != old_customer
+
+
+def test_fact_customer_key_follows_a_corrected_order(modules, db, task_conn, execution_id):
+    seed_base(db)
+    run_all_dims(modules, task_conn, execution_id)
+    run_facts(modules, task_conn, execution_id)
+
+    db.cursor().execute("UPDATE ORDER_DDS.dbo.staging_raw_Orders SET CustomerID = 'ANATR' WHERE OrderID = 10248")
+    fact, _ = run_facts(modules, task_conn, execution_id)
+
+    assert fact["rows_updated"] == 2
+    anatr = scalar(db, "SELECT CustomerID_SK FROM ORDER_DDS.dbo.DimCustomers WHERE CustomerID_NK = 'ANATR' AND IsCurrent = 1")
+    assert [tuple(r) for r in rows(db, "SELECT DISTINCT CustomerID_SK FROM ORDER_DDS.dbo.FactOrders WHERE OrderID_NK = 10248")] == [(anatr,)]
+
 def test_fact_rerun_is_idempotent(modules, db, task_conn, execution_id):
     seed_base(db)
     run_all_dims(modules, task_conn, execution_id)
@@ -410,6 +476,20 @@ def test_validation_quarantines_bad_row(modules, db, task_conn, execution_id):
         SELECT SUM(rows_quarantined) FROM ORDER_DDS.audit.task_logs
         WHERE execution_id = ? AND task_name = 'validate_staging'""", execution_id) >= 1
 
+
+
+def test_validation_quarantines_customer_id_differing_only_by_case(modules, db, task_conn, execution_id):
+    from pipeline_dimensional_data import validators
+    seed_base(db)
+    db.cursor().execute("""
+        INSERT INTO ORDER_DDS.dbo.staging_raw_Customers (CustomerID, CompanyName) VALUES ('alfki', 'Lower-case copy')""")
+    # 1 bad row out of 3 is above the 5 % halt threshold, so validate with a higher one
+    result = validators.validate_staging(task_conn, execution_id, LOGGER, halt_threshold=0.5)
+
+    assert result["success"], result
+    assert result["tables"]["staging_raw_Customers"]["rows_quarantined"] == 1
+    run_dim(modules, task_conn, execution_id, "update_dim_customers")
+    assert [tuple(r) for r in rows(db, "SELECT CustomerID_NK FROM ORDER_DDS.dbo.DimCustomers ORDER BY CustomerID_NK")] == [("ALFKI",), ("ANATR",)]
 
 def test_validation_halts_when_too_many_bad_rows(modules, db, task_conn, execution_id):
     seed_base(db)

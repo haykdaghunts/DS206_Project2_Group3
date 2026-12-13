@@ -81,19 +81,37 @@ def test_run_sql_task_none_format_param_fails_cleanly(conn):
     conn.cursor.return_value.execute.assert_not_called()
 
 
-def test_run_sql_task_survives_audit_failure(conn):
-    # first execute (the real SQL) works, second execute (the audit INSERT) fails
-    conn.cursor.return_value.execute.side_effect = [None, pyodbc.Error("audit down")]
+def test_run_sql_task_fails_and_rolls_back_when_audit_insert_fails(conn):
+    # the real SQL works, the SUCCESS audit INSERT fails (and so does the FAILED one):
+    # the task must not report success without its audit row, and nothing is committed
+    conn.cursor.return_value.execute.side_effect = [None, pyodbc.Error("audit down"), pyodbc.Error("audit down")]
     with patch.object(tasks.utils, "load_query", return_value="SELECT 1"):
         result = tasks.run_sql_task(conn, EID, "t", "q", "src", "tgt", {})
-    assert result["success"] is True
+    assert result["success"] is False
+    assert "audit.task_logs" in result["error"]
+    conn.commit.assert_not_called()
+    conn.rollback.assert_called()
+
+
+def test_run_sql_task_writes_success_row_inside_the_task_transaction(conn):
+    with patch.object(tasks.utils, "load_query", return_value="SELECT 1"), \
+         patch.object(tasks, "log_task", return_value=True) as log:
+        tasks.run_sql_task(conn, EID, "t", "q", "src", "tgt", {})
+    assert log.call_args.kwargs["commit"] is False   # committed together with the task
+    conn.commit.assert_called_once()
 
 
 # --------------------------------------------------------------------------- audit helpers
 def test_log_task_failure_does_not_raise(conn):
     conn.cursor.return_value.execute.side_effect = pyodbc.Error("audit down")
-    tasks.log_task(conn, EID, "t", "s", "d", None, None, "SUCCESS")  # must not raise
+    assert tasks.log_task(conn, EID, "t", "s", "d", None, None, "SUCCESS") is False  # must not raise
     conn.rollback.assert_called_once()
+
+
+def test_log_task_without_commit_leaves_the_transaction_open(conn):
+    assert tasks.log_task(conn, EID, "t", "s", "d", None, None, "SUCCESS", commit=False) is True
+    conn.cursor.return_value.execute.assert_called_once()
+    conn.commit.assert_not_called()
 
 
 def test_log_task_inserts_and_commits(conn):
@@ -160,6 +178,25 @@ def test_task_load_staging_logs_one_row_per_table(conn):
     assert result["rows_inserted"] == 838
     assert log.call_count == 2
     assert all(c.args[STATUS_ARG] == "SUCCESS" for c in log.call_args_list)
+
+
+def test_task_load_staging_fails_when_audit_rows_cannot_be_written(conn):
+    with patch.object(tasks.staging_loader, "load_excel_to_staging", return_value={"staging_raw_Orders": 830}), \
+         patch.object(tasks, "log_task", return_value=False):
+        result = tasks.task_load_staging(conn, EID, None)
+    assert result["success"] is False
+    assert "audit.task_logs" in result["error"]
+
+
+def test_task_validate_staging_fails_when_audit_rows_cannot_be_written(conn):
+    ok = {"success": True, "error_message": None,
+          "tables": {"staging_raw_Orders": {"rows_read": 100, "rows_valid": 100,
+                                            "rows_quarantined": 0, "critical": 0, "warnings": 0}}}
+    with patch.object(tasks.validators, "validate_staging", return_value=ok), \
+         patch.object(tasks, "log_task", return_value=False):
+        result = tasks.task_validate_staging(conn, EID, None)
+    assert result["success"] is False
+    assert "audit.task_logs" in result["error"]
 
 
 def test_task_load_staging_loader_exception_returns_failure(conn):

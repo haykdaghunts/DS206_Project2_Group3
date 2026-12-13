@@ -6,6 +6,9 @@ Rules from the team plan (Section 2.4):
   * no task_* function raises; it catches, logs, and returns success False
   * log_task / start_pipeline_run / end_pipeline_run commit by themselves, so an audit row
     survives a rolled-back task
+  * a SUCCESS row is written in the same transaction as the task's changes (commit=False), so a
+    task can never succeed without its audit row: if the audit insert fails, the task is rolled
+    back and reported as failed
   * teammates' modules are called through the module (staging_loader.x, validators.x) so tests can patch them
 """
 from datetime import datetime
@@ -61,8 +64,14 @@ def end_pipeline_run(conn, execution_id, status, error_message=None) -> None:
 
 def log_task(conn, execution_id, task_name, source_table, target_table, started_at, ended_at, status,
              rows_read=0, rows_inserted=0, rows_updated=0, rows_deleted=0, rows_quarantined=0,
-             error_message=None) -> None:
-    """INSERT one audit.task_logs row and commit. Never raises: an audit failure must not hide the real error."""
+             error_message=None, commit=True) -> bool:
+    """
+    INSERT one audit.task_logs row (and commit it unless commit=False).
+
+    Never raises, so an audit failure cannot hide the real error. Returns False if the row
+    could not be written; the open transaction is then rolled back, and the caller must
+    treat the task as failed.
+    """
     try:
         cur = conn.cursor()
         cur.execute(
@@ -73,9 +82,12 @@ def log_task(conn, execution_id, task_name, source_table, target_table, started_
             execution_id, task_name, source_table, target_table, started_at, ended_at,
             rows_read, rows_inserted, rows_updated, rows_deleted, rows_quarantined, status, error_message,
         )
-        conn.commit()
+        if commit:
+            conn.commit()
+        return True
     except pyodbc.Error:
         _safe_rollback(conn)
+        return False
 
 
 # --------------------------------------------------------------------------- SQL runner
@@ -89,11 +101,13 @@ def run_sql_task(conn, execution_id, task_name, query_name, source_table, target
         cur = conn.cursor()
         cur.execute(sql, *sql_params)
         row = cur.fetchone()  # the single 4-column result set
-        conn.commit()
         counts = dict(rows_read=row[0] or 0, rows_inserted=row[1] or 0,
                       rows_updated=row[2] or 0, rows_deleted=row[3] or 0)
-        log_task(conn, execution_id, task_name, source_table, target_table,
-                 started, datetime.now(), 'SUCCESS', **counts)
+        # the SUCCESS audit row is part of the task's transaction: both are committed or neither
+        if not log_task(conn, execution_id, task_name, source_table, target_table,
+                        started, datetime.now(), 'SUCCESS', commit=False, **counts):
+            raise RuntimeError("could not write audit.task_logs; the task's changes were rolled back")
+        conn.commit()
         _log(logger, 'info', f"{task_name} OK {counts}")
         return {'success': True, **counts}
     except Exception as e:  # tasks never raise
@@ -120,9 +134,11 @@ def task_load_staging(conn, execution_id, logger) -> dict:
             conn, str(config.RAW_DATA_FILE), config.STAGING_TABLES)
         sheet_by_table = {table: sheet for sheet, table in config.STAGING_TABLES.items()}
         ended = datetime.now()
-        for table, n in counts.items():
-            log_task(conn, execution_id, 'load_staging', sheet_by_table.get(table, table), table,
-                     started, ended, 'SUCCESS', rows_read=n, rows_inserted=n)
+        logged = [log_task(conn, execution_id, 'load_staging', sheet_by_table.get(table, table), table,
+                           started, ended, 'SUCCESS', rows_read=n, rows_inserted=n)
+                  for table, n in counts.items()]
+        if not all(logged):
+            raise RuntimeError("could not write audit.task_logs for load_staging")
         total = sum(counts.values())
         _log(logger, 'info', f"load_staging OK tables={len(counts)} rows={total}")
         return {'success': True, 'rows_read': total, 'rows_inserted': total,
@@ -151,11 +167,12 @@ def task_validate_staging(conn, execution_id, logger) -> dict:
             critical = info.get('critical', 0)
             # a table "halted" the run if it was empty or over the critical threshold
             halted = (not ok) and (rows_read == 0 or critical / rows_read > threshold)
-            log_task(conn, execution_id, 'validate_staging', table, table, started, ended,
-                     'FAILED' if halted else 'SUCCESS',
-                     rows_read=rows_read,
-                     rows_quarantined=info.get('rows_quarantined', 0),
-                     error_message=error_message if halted else None)
+            if not log_task(conn, execution_id, 'validate_staging', table, table, started, ended,
+                            'FAILED' if halted else 'SUCCESS',
+                            rows_read=rows_read,
+                            rows_quarantined=info.get('rows_quarantined', 0),
+                            error_message=error_message if halted else None) and ok:
+                raise RuntimeError("could not write audit.task_logs for validate_staging")
 
         if not ok:
             _log(logger, 'error', f"validate_staging FAILED: {error_message}")
