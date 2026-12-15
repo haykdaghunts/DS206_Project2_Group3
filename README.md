@@ -22,7 +22,8 @@ python main.py --start_date=1996-07-01 --end_date=1998-12-31
 9. [Testing](#9-testing)
 10. [Design decisions](#10-design-decisions)
 11. [Repository layout](#11-repository-layout)
-12. [Team](#12-team)
+12. [Power BI dashboard (extra credit)](#12-power-bi-dashboard-extra-credit)
+13. [Team](#13-team)
 
 ---
 
@@ -190,7 +191,7 @@ python main.py --start_date=1997-01-01 --end_date=1997-12-31
 
 Console summary of a full run (detailed lines go to the log, see section 8):
 ```
-Pipeline SUCCESS | execution_id=58c6964d-4222-4262-90d0-8db4f3ebbbc3
+Pipeline SUCCESS | execution_id=731cf27d-8ec0-41da-8c49-7146237ec273
   load_staging | SUCCESS
   validate_staging | SUCCESS
   update_dim_region | SUCCESS
@@ -296,22 +297,23 @@ New database audit timestamps use UTC. Existing timestamps are left as recorded.
 
 ## 8. Logging
 
-`logger.py` writes to the console and to `logs/logs_dimensional_data_pipeline.txt`. Every line carries the run's `execution_id`:
+`logger.py` writes to the console and to `logs/logs_dimensional_data_pipeline.txt`. Every line carries the run's `execution_id`.
 
-Format: `timestamp | level | execution_id | module | message`. Lines from the committed log, which holds an initial load followed by a rerun with the same arguments:
+Format: `timestamp | level | execution_id | module | message`. Lines from the committed log, which holds an initial load on a fresh database followed by a rerun with the same arguments:
 
 ```
-2026-12-13 12:32:45,058 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | load_staging OK tables=10 rows=3259
-2026-12-13 12:32:45,094 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Customers: read=91 valid=91 quarantined=0 warnings=0
-2026-12-13 12:32:45,122 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | validate_staging OK
-2026-12-13 12:32:45,483 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_customers OK {'rows_read': 91, 'rows_inserted': 91, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,780 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 2155, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,844 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_fact_error OK {'rows_read': 0, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,272 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | load_staging OK tables=10 rows=3259
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Customers: read=91 valid=91 quarantined=0 warnings=0
+2026-12-15 13:33:25,323 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | validate_staging OK
+2026-12-15 13:33:25,704 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_customers OK {'rows_read': 91, 'rows_inserted': 91, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,983 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 2155, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,085 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_fact_error OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
 ...
-2026-12-13 12:32:46,880 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:27,173 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:27,246 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_fact_error OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
 ```
 
-These example logs predate the shared fact query. The current `update_fact_error` task counts all candidate lines read, including resolved ones. A clean full run now reports 2,155 lines read and zero errors.
+`update_fact_error` reports every candidate order line it checked as `rows_read` (2,155); `rows_inserted = 0` means none of them was an error.
 
 The second run (different `execution_id`) reloads staging but changes nothing in the dimensions or the fact table, which shows that reruns are idempotent.
 
@@ -339,22 +341,21 @@ ALLOW_DB_WIPE=1 pytest -v                       # everything
 
 ## 10. Design decisions
 
-- Reloading staging resets its identity values. The pipeline records each batch's natural keys in `audit.source_rows`. Reordering a workbook updates current row references without creating new SCD2 or SCD4 business versions. Always include the run and source table when tracing a staging row.
+- **Staging lineage survives reloads.** Reloading staging resets its identity values. The pipeline records each batch's natural keys in `audit.source_rows`. Reordering a workbook updates current row references without creating new SCD2 or SCD4 business versions. Always include the run and source table when tracing a staging row.
 - **Snowflaked references use natural keys.** `DimProducts.CategoryID_NK`/`SupplierID_NK`, `DimTerritories.RegionID_NK` and `DimEmployees.ReportsTo_NK` are stored as natural keys, because the referenced dimensions are hard-deleted (SCD1/SCD3 with delete) or versioned (SCD4).
 - **No FK constraints from FactOrders to the dimensions.** "With delete" dimensions are hard-deleted, which FK constraints would block. Referential integrity is enforced by the pipeline instead: rows whose keys don't resolve go to `fact_error`.
 - **SCD2 lookup uses the current row.** FactOrders points to the dimension row that was current when the fact was loaded (`IsCurrent = 1`). A later SCD2 change does not re-point existing fact rows, so history is preserved. Additional and replacement lines inherit the original customer version for that order. A correction to a different customer uses that customer's current key.
-- Deleting an employee or territory moves its attributes into `DimEmployees_Archive` or `DimTerritories_Archive` in the same transaction. Join historical sales to `DimEmployees_All` and `DimTerritories_All` by surrogate key. The views flag archived rows with `is_deleted`. Current order lookups use the active tables only. The archive cannot recover attributes deleted before this upgrade.
-- `fact_error` uses the order and product IDs. An existing good fact can coexist with an error for a rejected correction. The error clears when the attempted line resolves or is removed in scope. Quarantined headers use the original date and reason from this run's validation record. Orphans with no recoverable date are considered on every run.
+- **Deleted members stay joinable.** Deleting an employee or territory moves its attributes into `DimEmployees_Archive` or `DimTerritories_Archive` in the same transaction. Join historical sales to `DimEmployees_All` and `DimTerritories_All` by surrogate key. The views flag archived rows with `is_deleted`. Current order lookups use the active tables only. The archive cannot recover attributes deleted before this upgrade.
+- **fact_error is keyed on the order line.** `fact_error` uses the order and product IDs. An existing good fact can coexist with an error for a rejected correction. The error clears when the attempted line resolves or is removed in scope. Quarantined headers use the original date and reason from this run's validation record. Orphans with no recoverable date are considered on every run.
 - **Freight** is an order-level amount and repeats on every order line. Aggregate it per order, not per line.
 - **`TerritoryID` is a 5-character string.** It is zero-padded on load (`1581` → `01581`) so it joins to Orders.
-- Python commits one task at a time. The loader and validator accept `commit=False` so the calling task can include its audit writes in the transaction.
+- **One transaction per task.** Python commits one task at a time. The loader and validator accept `commit=False` so the calling task can include its audit writes in the transaction.
 - **`QUOTED_IDENTIFIER ON`** is required by the filtered SCD2 indexes and the computed `SalesAmount` column. The DDL sets it, and `init_db.sh` runs `sqlcmd -I`.
-
 - **Change detection in the SCD scripts.** Each script compares the staging row with the dimension row using `EXISTS (SELECT src... EXCEPT SELECT dst...)`. This treats NULLs as equal and needs no column-by-column `OR` chain. Text columns are compared with `COLLATE Latin1_General_100_BIN2`, so a case-only correction counts as a change. A rerun with unchanged data therefore updates nothing.
 - **Durable keys.** SCD2 dimensions get a new `{X}ID_SK` for each version, while `{X}ID_Durable_SK` stays the same across versions of one entity. SCD4 keeps one current row in `DimSuppliers`; the old values go to `DimSuppliers_History` under the same `SupplierID_SK`.
-- A quarantined dimension row protects the corresponding key from deletion. If its key is unusable, deletions for that dimension wait for a reliable snapshot.
-- The current source order date determines the inclusive window. A complete order with at least one valid line replaces superseded product keys and reports the deletion count. A missing header or an order with no remaining details never triggers a blanket delete. A source with omitted valid lines and no validation errors is treated as a correction, so use the full workbook.
-- Both fact tasks use `fact_source.sql` to check the same attempted lines. If a rejected detail would leave an old line behind, the pipeline defers changes to its siblings and explains why in `fact_error`. This preserves a consistent customer and shipping state. Valid lines on new orders can load independently.
+- **Quarantined rows are not deletions.** A quarantined dimension row protects the corresponding key from deletion. If its key is unusable, deletions for that dimension wait for a reliable snapshot.
+- **Fact MERGE and date window.** The current source order date determines the inclusive window. A complete order with at least one valid line replaces superseded product keys and reports the deletion count. A missing header or an order with no remaining details never triggers a blanket delete. A source with omitted valid lines and no validation errors is treated as a correction, so use the full workbook.
+- **Shared fact source.** Both fact tasks use `fact_source.sql` to check the same attempted lines. If a rejected detail would leave an old line behind, the pipeline defers changes to its siblings and explains why in `fact_error`. This preserves a consistent customer and shipping state. Valid lines on new orders can load independently.
 - **One run at a time.** See section 7: an application lock prevents two runs from loading staging at once, and runs left `RUNNING` by a killed process are closed as `FAILED`.
 
 ---
@@ -370,17 +371,35 @@ pipeline_dimensional_data/queries/
                             update_dim_{categories,customers,employees,products,region,shippers,suppliers,territories}.sql
                             fact_source.sql  update_fact.sql  update_fact_error.sql
 logs/                       logs_dimensional_data_pipeline.txt
+dashboard/                  group3_dashboard.pbix
 tests/                      conftest.py  test_utils.py  test_validators.py  test_tasks.py  test_flow.py  test_integration.py
 ```
 
 ---
 
-## 12. Team
+## 12. Power BI dashboard (extra credit)
+
+`dashboard/group3_dashboard.pbix` connects to `ORDER_DDS`. Section 4 explains how to point it at your server. Run the pipeline first, then use **Home → Refresh**.
+
+| Page | Content |
+|---|---|
+| Sales Overview | Monthly net sales with YTD, previous year and YoY % (line), net sales by product category (bar), top 10 customers by net sales (table), net sales card; slicers: date, category; Reset button |
+| Shipping Performance | Late orders by order month (line), orders and late-shipment rate by shipping company (column), shipping performance by country (matrix), late-shipment rate card; slicers: date, shipper; Reset button |
+| Customer Details | Drill-through target for one customer: monthly sales with MTD/QTD and previous month/quarter (line), products ordered (table), orders and net sales cards; slicers: date, category; Reset and Back buttons |
+
+- **Measures (DAX):** `Net Sales`, `Orders`, `Units Sold`, and others.
+- **Date intelligence:** `Sales MTD/QTD/YTD`, `Sales Previous Month/Quarter/Year`, `Sales YoY %`, `Orders MTD/YTD`, built on a `DimDate` date table in the Power BI model.
+- **CALCULATE + FILTER:** `Discounted Sales`, `Shipped Orders`, `Unshipped Orders`, `On-Time Orders`, `Late Orders`, plus `Late Shipment Rate`.
+- **Interactivity:** custom tooltips on four visuals, and a drill-through from customers to the Customer Details page.
+
+---
+
+## 13. Team
 
 | Member | Contribution |
 |---|---|
-| [haykdaghunts](https://github.com/haykdaghunts) | Docker setup, DDL (staging, dimensional, audit), integration tests, README |
-| [RobertSarinyan](https://github.com/RobertSarinyan) | utils, logger, config, DimensionalDataFlow orchestration, CLI, unit tests |
+| [haykdaghunts](https://github.com/haykdaghunts) | Docker setup, DDL (staging, dimensional, audit), integration tests, edge-case fixes, pipeline log, README |
+| [RobertSarinyan](https://github.com/RobertSarinyan) | utils, logger, config, DimensionalDataFlow orchestration, CLI, unit tests, ETL reliability fixes (row lineage, archives, order corrections), Power BI dashboard |
 | [narvardanyan](https://github.com/narvardanyan) | Excel → staging loader, Pydantic validators, validator tests |
 | [StepanTitanyan](https://github.com/StepanTitanyan) | Dimension SCD scripts (SCD1 / SCD1+delete / SCD2 / SCD3+delete / SCD4) |
 | [HakobyanShushanna](https://github.com/HakobyanShushanna) | Fact and fact_error scripts, pipeline tasks and audit logging, task tests |
