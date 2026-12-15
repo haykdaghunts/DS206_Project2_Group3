@@ -1,44 +1,44 @@
-2026-12-13 12:32:45,058 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | load_staging OK tables=10 rows=3259
-2026-12-13 12:32:45,094 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Categories: read=8 valid=8 quarantined=0 warnings=0
-2026-12-13 12:32:45,094 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Customers: read=91 valid=91 quarantined=0 warnings=0
-2026-12-13 12:32:45,095 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Employees: read=9 valid=9 quarantined=0 warnings=0
-2026-12-13 12:32:45,095 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_OrderDetails: read=2155 valid=2155 quarantined=0 warnings=0
-2026-12-13 12:32:45,095 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Orders: read=830 valid=830 quarantined=0 warnings=0
-2026-12-13 12:32:45,095 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Products: read=77 valid=77 quarantined=0 warnings=0
-2026-12-13 12:32:45,095 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Region: read=4 valid=4 quarantined=0 warnings=0
-2026-12-13 12:32:45,095 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Shippers: read=3 valid=3 quarantined=0 warnings=0
-2026-12-13 12:32:45,095 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Suppliers: read=29 valid=29 quarantined=0 warnings=0
-2026-12-13 12:32:45,095 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | validators | validate staging_raw_Territories: read=53 valid=53 quarantined=0 warnings=0
-2026-12-13 12:32:45,122 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | validate_staging OK
-2026-12-13 12:32:45,188 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_region OK {'rows_read': 4, 'rows_inserted': 4, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,247 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_territories OK {'rows_read': 53, 'rows_inserted': 53, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,285 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_categories OK {'rows_read': 8, 'rows_inserted': 8, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,357 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_suppliers OK {'rows_read': 29, 'rows_inserted': 29, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,430 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_products OK {'rows_read': 77, 'rows_inserted': 77, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,483 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_customers OK {'rows_read': 91, 'rows_inserted': 91, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,550 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_employees OK {'rows_read': 9, 'rows_inserted': 9, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,573 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_dim_shippers OK {'rows_read': 3, 'rows_inserted': 3, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,780 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 2155, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:45,844 | INFO     | 58c6964d-4222-4262-90d0-8db4f3ebbbc3 | tasks | update_fact_error OK {'rows_read': 0, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,436 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | load_staging OK tables=10 rows=3259
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Categories: read=8 valid=8 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Customers: read=91 valid=91 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Employees: read=9 valid=9 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_OrderDetails: read=2155 valid=2155 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Orders: read=830 valid=830 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Products: read=77 valid=77 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Region: read=4 valid=4 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Shippers: read=3 valid=3 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Suppliers: read=29 valid=29 quarantined=0 warnings=0
-2026-12-13 12:32:46,461 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | validators | validate staging_raw_Territories: read=53 valid=53 quarantined=0 warnings=0
-2026-12-13 12:32:46,479 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | validate_staging OK
-2026-12-13 12:32:46,502 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_dim_region OK {'rows_read': 4, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,528 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_dim_territories OK {'rows_read': 53, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,552 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_dim_categories OK {'rows_read': 8, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,597 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_dim_suppliers OK {'rows_read': 29, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,632 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_dim_products OK {'rows_read': 77, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,670 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_dim_customers OK {'rows_read': 91, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,718 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_dim_employees OK {'rows_read': 9, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,737 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_dim_shippers OK {'rows_read': 3, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,880 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
-2026-12-13 12:32:46,904 | INFO     | 20b39a1d-327b-4643-a40b-61ec676fd809 | tasks | update_fact_error OK {'rows_read': 0, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,272 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | load_staging OK tables=10 rows=3259
+2026-12-15 13:33:25,302 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Categories: read=8 valid=8 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Customers: read=91 valid=91 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Employees: read=9 valid=9 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_OrderDetails: read=2155 valid=2155 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Orders: read=830 valid=830 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Products: read=77 valid=77 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Region: read=4 valid=4 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Shippers: read=3 valid=3 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Suppliers: read=29 valid=29 quarantined=0 warnings=0
+2026-12-15 13:33:25,303 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | validators | validate staging_raw_Territories: read=53 valid=53 quarantined=0 warnings=0
+2026-12-15 13:33:25,323 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | validate_staging OK
+2026-12-15 13:33:25,384 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_region OK {'rows_read': 4, 'rows_inserted': 4, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,447 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_territories OK {'rows_read': 53, 'rows_inserted': 53, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,491 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_categories OK {'rows_read': 8, 'rows_inserted': 8, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,563 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_suppliers OK {'rows_read': 29, 'rows_inserted': 29, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,645 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_products OK {'rows_read': 77, 'rows_inserted': 77, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,704 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_customers OK {'rows_read': 91, 'rows_inserted': 91, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,750 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_employees OK {'rows_read': 9, 'rows_inserted': 9, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,769 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_dim_shippers OK {'rows_read': 3, 'rows_inserted': 3, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:25,983 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 2155, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,085 | INFO     | 731cf27d-8ec0-41da-8c49-7146237ec273 | tasks | update_fact_error OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,705 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | load_staging OK tables=10 rows=3259
+2026-12-15 13:33:26,729 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Categories: read=8 valid=8 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Customers: read=91 valid=91 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Employees: read=9 valid=9 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_OrderDetails: read=2155 valid=2155 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Orders: read=830 valid=830 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Products: read=77 valid=77 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Region: read=4 valid=4 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Shippers: read=3 valid=3 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Suppliers: read=29 valid=29 quarantined=0 warnings=0
+2026-12-15 13:33:26,730 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | validators | validate staging_raw_Territories: read=53 valid=53 quarantined=0 warnings=0
+2026-12-15 13:33:26,744 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | validate_staging OK
+2026-12-15 13:33:26,762 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_dim_region OK {'rows_read': 4, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,783 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_dim_territories OK {'rows_read': 53, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,810 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_dim_categories OK {'rows_read': 8, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,856 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_dim_suppliers OK {'rows_read': 29, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,890 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_dim_products OK {'rows_read': 77, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,925 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_dim_customers OK {'rows_read': 91, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,945 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_dim_employees OK {'rows_read': 9, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:26,959 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_dim_shippers OK {'rows_read': 3, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:27,173 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_fact OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
+2026-12-15 13:33:27,246 | INFO     | e6d3d285-61d6-4cc8-9cd9-118a3d09078f | tasks | update_fact_error OK {'rows_read': 2155, 'rows_inserted': 0, 'rows_updated': 0, 'rows_deleted': 0}
