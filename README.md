@@ -23,7 +23,6 @@ python main.py --start_date=1996-07-01 --end_date=1998-12-31
 10. [Design decisions](#10-design-decisions)
 11. [Repository layout](#11-repository-layout)
 12. [Power BI dashboard (extra credit)](#12-power-bi-dashboard-extra-credit)
-13. [Team](#13-team)
 
 ---
 
@@ -391,15 +390,3 @@ tests/                      conftest.py  test_utils.py  test_validators.py  test
 - **Date intelligence:** `Sales MTD/QTD/YTD`, `Sales Previous Month/Quarter/Year`, `Sales YoY %`, `Orders MTD/YTD`, built on a `DimDate` date table in the Power BI model.
 - **CALCULATE + FILTER:** `Discounted Sales`, `Shipped Orders`, `Unshipped Orders`, `On-Time Orders`, `Late Orders`, plus `Late Shipment Rate`.
 - **Interactivity:** custom tooltips on four visuals, and a drill-through from customers to the Customer Details page.
-
----
-
-## 13. Team
-
-| Member | Contribution |
-|---|---|
-| [haykdaghunts](https://github.com/haykdaghunts) | Docker setup, DDL (staging, dimensional, audit), integration tests, edge-case fixes, pipeline log, README |
-| [RobertSarinyan](https://github.com/RobertSarinyan) | utils, logger, config, DimensionalDataFlow orchestration, CLI, unit tests, ETL reliability fixes (row lineage, archives, order corrections), Power BI dashboard |
-| [narvardanyan](https://github.com/narvardanyan) | Excel → staging loader, Pydantic validators, validator tests |
-| [StepanTitanyan](https://github.com/StepanTitanyan) | Dimension SCD scripts (SCD1 / SCD1+delete / SCD2 / SCD3+delete / SCD4) |
-| [HakobyanShushanna](https://github.com/HakobyanShushanna) | Fact and fact_error scripts, pipeline tasks and audit logging, task tests |
